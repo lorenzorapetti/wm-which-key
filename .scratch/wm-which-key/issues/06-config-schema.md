@@ -4,7 +4,7 @@ Type: grilling
 Status: open
 Label: wayfinder:grilling
 Parent: [map](../map.md)
-Blocked by: 04, 05
+Blocked by: 04, 05, 07
 
 ## Question
 

@@ -22,12 +22,17 @@ A v1 spec for **wm-which-key**, ready to hand off for implementation. wm-which-k
 
 ## Decisions so far
 
+- [Hyprland IPC](issues/01-hyprland-ipc.md): sockets give submap/reload/focus events and bind descriptions; 0.57 hides submap targets; skip hyprland-rs, write our own client.
+- [Umbriel IPC](issues/02-umbriel-ipc.md): stacked Submaps with a submap event and focused output, but no bind listing, descriptions or reload event; no crate.
+- [Popup render stack](issues/03-popup-render-stack.md): SCTK + pangocairo recommended over pure-Rust tiny-skia + cosmic-text; output fixed per surface.
+
 ## Not yet specified
 
 - Following the Noctalia colour scheme / theme automatically.
 - Multi-monitor edge cases (focus moves while the Popup is shown; output hot-plug).
 - Packaging: Nix flake, home-manager module.
-- Whether the Popup shows a breadcrumb of nested Submaps.
+- Whether the Popup shows a breadcrumb of nested Submaps (Umbriel nests Submaps as a stack; Hyprland does not).
+- Filing upstream requests (Hyprland: submap target in `binds -j`; Umbriel: keybinds query, reload event, descriptions) and how the spec tracks them.
 
 ## Out of scope
 
