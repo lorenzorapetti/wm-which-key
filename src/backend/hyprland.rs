@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 
 use calloop::channel::Sender;
+use serde::Deserialize;
 
-use super::BackendEvent;
+use super::{BackendEvent, Bind, Modifier};
 
 /// The paths of one Hyprland instance's sockets.
 #[derive(Debug, Clone)]
@@ -62,6 +63,99 @@ impl Sockets {
             name => name,
         }))
     }
+
+    /// Every effective Bind, from `j/binds`.
+    fn binds(&self) -> io::Result<Vec<Bind>> {
+        let reply = self.request("j/binds")?;
+        let binds: Vec<HyprBind> = serde_json::from_str(&reply)?;
+        Ok(effective_binds(binds))
+    }
+}
+
+/// One entry of `j/binds`, keeping only the fields the backend reads.
+#[derive(Deserialize)]
+struct HyprBind {
+    submap: String,
+    /// Hyprland writes this one as the string `"true"` or `"false"`.
+    #[serde(deserialize_with = "bool_from_string")]
+    submap_universal: bool,
+    modmask: u32,
+    key: String,
+    /// Non-zero for `code:NN` Binds, whose `key` is then empty.
+    keycode: u32,
+    has_description: bool,
+    description: String,
+    dispatcher: String,
+}
+
+fn bool_from_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Str(other),
+            &"\"true\" or \"false\"",
+        )),
+    }
+}
+
+/// The xkb modifier bits of `modmask`, in keycap order.
+const MODIFIER_BITS: [(u32, Modifier); 4] = [
+    (64, Modifier::Super),
+    (1, Modifier::Shift),
+    (4, Modifier::Ctrl),
+    (8, Modifier::Alt),
+];
+
+impl From<HyprBind> for Bind {
+    fn from(bind: HyprBind) -> Self {
+        Bind {
+            submap: bind.submap,
+            modifiers: MODIFIER_BITS
+                .iter()
+                .filter(|(bit, _)| bind.modmask & bit != 0)
+                .map(|&(_, modifier)| modifier)
+                .collect(),
+            // Written the way the config spells a keycode Bind.
+            key: if bind.key.is_empty() {
+                format!("code:{}", bind.keycode)
+            } else {
+                bind.key
+            },
+            description: bind.has_description.then_some(bind.description),
+            action: bind.dispatcher,
+        }
+    }
+}
+
+/// Folds universal Binds into every Submap: each one is replaced, where it
+/// stands, by one copy for the default layer and one for each Submap.
+/// Hyprland has no Submap list, so the Submaps are those the Binds name.
+fn effective_binds(binds: Vec<HyprBind>) -> Vec<Bind> {
+    let mut submaps = vec![String::new()];
+    for bind in &binds {
+        if !bind.submap_universal && !submaps.contains(&bind.submap) {
+            submaps.push(bind.submap.clone());
+        }
+    }
+    binds
+        .into_iter()
+        .flat_map(|bind| {
+            let universal = bind.submap_universal;
+            let bind = Bind::from(bind);
+            if universal {
+                submaps
+                    .iter()
+                    .map(|submap| Bind {
+                        submap: submap.clone(),
+                        ..bind.clone()
+                    })
+                    .collect()
+            } else {
+                vec![bind]
+            }
+        })
+        .collect()
 }
 
 /// The stack for a Submap name, where empty means the default layer.
@@ -91,6 +185,16 @@ fn forward_submap_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<Bac
         tx.send(BackendEvent::SubmapStackChanged(stack.to_vec()))
             .is_ok()
     };
+
+    // Binds go first, so that the first Submap already has them.
+    match sockets.binds() {
+        Ok(binds) => {
+            if tx.send(BackendEvent::BindsChanged(binds)).is_err() {
+                return;
+            }
+        }
+        Err(e) => eprintln!("wm-which-key: could not fetch the Hyprland binds: {e}"),
+    }
 
     let mut stack = sockets.current_stack().unwrap_or_else(|e| {
         eprintln!("wm-which-key: could not query the current Hyprland submap: {e}");
@@ -142,7 +246,8 @@ mod tests {
     use calloop::channel::{self, Event};
 
     use super::*;
-    use crate::testing::FakeHyprland;
+    use crate::backend::{Bind, Modifier};
+    use crate::testing::{FakeHyprland, binds_json, hypr_bind};
 
     /// What the main loop has received from the backend so far.
     #[derive(Default)]
@@ -182,6 +287,147 @@ mod tests {
         received.events
     }
 
+    /// The Submap stacks the backend sent, in order.
+    fn stacks_from(hyprland: &FakeHyprland) -> Vec<BackendEvent> {
+        events_from(hyprland)
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::SubmapStackChanged(_)))
+            .collect()
+    }
+
+    fn bind(
+        submap: &str,
+        modifiers: &[Modifier],
+        key: &str,
+        description: Option<&str>,
+        action: &str,
+    ) -> Bind {
+        Bind {
+            submap: submap.into(),
+            modifiers: modifiers.to_vec(),
+            key: key.into(),
+            description: description.map(Into::into),
+            action: action.into(),
+        }
+    }
+
+    const RECORDED_BINDS: &str = include_str!("hyprland/testdata/binds.json");
+
+    #[test]
+    fn startup_sends_the_recorded_binds_then_the_submap() {
+        use Modifier::*;
+        let hyprland = FakeHyprland::start_with_binds(RECORDED_BINDS, "default", &[] as &[&str]);
+
+        assert_eq!(
+            events_from(&hyprland),
+            [
+                BackendEvent::BindsChanged(vec![
+                    bind(
+                        "",
+                        &[Super],
+                        "RETURN",
+                        Some("Open Terminal"),
+                        "HL.Dispatcher(exec_cmd)"
+                    ),
+                    bind(
+                        "",
+                        &[Super, Shift],
+                        "E",
+                        Some("Open Terminal File Manager"),
+                        "HL.Dispatcher(exec_cmd)"
+                    ),
+                    bind(
+                        "",
+                        &[Super, Ctrl],
+                        "E",
+                        Some("Open Emoji Search"),
+                        "HL.Dispatcher(exec_cmd)"
+                    ),
+                    bind(
+                        "",
+                        &[Super, Shift, Ctrl, Alt],
+                        "E",
+                        Some("Open File Manager"),
+                        "HL.Dispatcher(exec_cmd)"
+                    ),
+                    bind(
+                        "",
+                        &[Super, Shift],
+                        "R",
+                        Some("Resize Submap"),
+                        "HL.Dispatcher(submap)"
+                    ),
+                    bind(
+                        "resize",
+                        &[],
+                        "LEFT",
+                        Some("Resize Left"),
+                        "HL.Dispatcher(resize)"
+                    ),
+                    bind(
+                        "resize",
+                        &[],
+                        "M",
+                        Some("Maximize Column"),
+                        "function: 0x575e3e829010"
+                    ),
+                    bind(
+                        "resize",
+                        &[],
+                        "ESCAPE",
+                        Some("Exit Submap"),
+                        "HL.Dispatcher(submap)"
+                    ),
+                    bind("", &[Super], "mouse:272", None, "HL.Dispatcher(drag)"),
+                    bind("", &[Super], "X", None, "function: 0x575e3dd48f10"),
+                ]),
+                stack(&[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_universal_bind_is_in_the_default_layer_and_every_submap() {
+        use Modifier::*;
+        let json = binds_json(&[
+            hypr_bind("", false, 64, "RETURN", 0, "Terminal"),
+            hypr_bind("resize", false, 0, "LEFT", 0, "Left"),
+            hypr_bind("", true, 65, "Q", 0, "Kill"),
+            hypr_bind("layout", false, 0, "H", 0, "Horizontal"),
+        ]);
+        let hyprland = FakeHyprland::start_with_binds(&json, "default", &[] as &[&str]);
+
+        let exec = "HL.Dispatcher(exec_cmd)";
+        assert_eq!(
+            events_from(&hyprland)[0],
+            BackendEvent::BindsChanged(vec![
+                bind("", &[Super], "RETURN", Some("Terminal"), exec),
+                bind("resize", &[], "LEFT", Some("Left"), exec),
+                bind("", &[Super, Shift], "Q", Some("Kill"), exec),
+                bind("resize", &[Super, Shift], "Q", Some("Kill"), exec),
+                bind("layout", &[Super, Shift], "Q", Some("Kill"), exec),
+                bind("layout", &[], "H", Some("Horizontal"), exec),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_keycode_bind_without_a_key_name_is_named_by_its_code() {
+        let json = binds_json(&[hypr_bind("resize", false, 0, "", 36, "")]);
+        let hyprland = FakeHyprland::start_with_binds(&json, "default", &[] as &[&str]);
+
+        assert_eq!(
+            events_from(&hyprland)[0],
+            BackendEvent::BindsChanged(vec![bind(
+                "resize",
+                &[],
+                "code:36",
+                None,
+                "HL.Dispatcher(exec_cmd)"
+            )])
+        );
+    }
+
     fn stack(names: &[&str]) -> BackendEvent {
         BackendEvent::SubmapStackChanged(names.iter().map(|name| name.to_string()).collect())
     }
@@ -190,14 +436,14 @@ mod tests {
     fn entering_a_submap_pushes_it_after_the_default_layer() {
         let hyprland = FakeHyprland::start("default", &["submap>>resize"]);
 
-        assert_eq!(events_from(&hyprland), [stack(&[]), stack(&["resize"])]);
+        assert_eq!(stacks_from(&hyprland), [stack(&[]), stack(&["resize"])]);
     }
 
     #[test]
     fn re_entering_the_active_submap_sends_nothing() {
         let hyprland = FakeHyprland::start("default", &["submap>>resize", "submap>>resize"]);
 
-        assert_eq!(events_from(&hyprland), [stack(&[]), stack(&["resize"])]);
+        assert_eq!(stacks_from(&hyprland), [stack(&[]), stack(&["resize"])]);
     }
 
     #[test]
@@ -205,7 +451,7 @@ mod tests {
         let hyprland = FakeHyprland::start("default", &["submap>>resize", "submap>>"]);
 
         assert_eq!(
-            events_from(&hyprland),
+            stacks_from(&hyprland),
             [stack(&[]), stack(&["resize"]), stack(&[])]
         );
     }
@@ -214,7 +460,7 @@ mod tests {
     fn starting_inside_a_submap_sends_it_first() {
         let hyprland = FakeHyprland::start("layout", &["submap>>layout", "submap>>"]);
 
-        assert_eq!(events_from(&hyprland), [stack(&["layout"]), stack(&[])]);
+        assert_eq!(stacks_from(&hyprland), [stack(&["layout"]), stack(&[])]);
     }
 
     #[test]
@@ -230,7 +476,7 @@ mod tests {
             ],
         );
 
-        assert_eq!(events_from(&hyprland), [stack(&[]), stack(&["odd>>name"])]);
+        assert_eq!(stacks_from(&hyprland), [stack(&[]), stack(&["odd>>name"])]);
     }
 
     #[test]
@@ -240,6 +486,6 @@ mod tests {
             &[b"activewindow>>kitty,caf\xe9".as_slice(), b"submap>>resize"],
         );
 
-        assert_eq!(events_from(&hyprland), [stack(&[]), stack(&["resize"])]);
+        assert_eq!(stacks_from(&hyprland), [stack(&[]), stack(&["resize"])]);
     }
 }

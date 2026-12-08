@@ -57,6 +57,31 @@ pub fn answer_requests(path: &Path, replies: &[(&str, &str)]) {
     });
 }
 
+/// One `j/binds` entry the way Hyprland 0.57 writes it, with an
+/// `exec_cmd` dispatcher. An empty `description` means it has none.
+pub fn hypr_bind(
+    submap: &str,
+    universal: bool,
+    modmask: u32,
+    key: &str,
+    keycode: u32,
+    description: &str,
+) -> String {
+    format!(
+        r#"{{"locked": false, "mouse": false, "release": false, "repeat": false, "longPress": false,
+"non_consuming": false, "auto_consuming": false, "has_description": {has_description},
+"modmask": {modmask}, "submap": "{submap}", "submap_universal": "{universal}",
+"key": "{key}", "keycode": {keycode}, "catch_all": false, "description": "{description}",
+"allow_input_capture": false, "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7"}}"#,
+        has_description = !description.is_empty(),
+    )
+}
+
+/// A `j/binds` reply holding `entries`.
+pub fn binds_json(entries: &[String]) -> String {
+    format!("[{}]", entries.join(",\n"))
+}
+
 fn bind(path: &Path) -> UnixListener {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     UnixListener::bind(path).unwrap_or_else(|e| panic!("bind {}: {e}", path.display()))
@@ -70,14 +95,25 @@ pub struct FakeHyprland {
 impl FakeHyprland {
     pub const SIGNATURE: &str = "fake_1700000000_1";
 
-    /// Starts a compositor whose request socket answers `submap` with
-    /// `current_submap` and whose event socket plays `events`, then closes.
+    /// Starts a compositor with no Binds whose request socket answers
+    /// `submap` with `current_submap` and whose event socket plays
+    /// `events`, then closes.
     pub fn start(current_submap: &str, events: &[impl AsRef<[u8]>]) -> Self {
+        Self::start_with_binds("[]", current_submap, events)
+    }
+
+    /// Like [`FakeHyprland::start`], with `binds_json` as the reply to
+    /// `j/binds`.
+    pub fn start_with_binds(
+        binds_json: &str,
+        current_submap: &str,
+        events: &[impl AsRef<[u8]>],
+    ) -> Self {
         let runtime_dir = tempfile::tempdir().unwrap();
         let instance = Self::instance_dir(runtime_dir.path());
         answer_requests(
             &instance.join(".socket.sock"),
-            &[("submap", current_submap)],
+            &[("submap", current_submap), ("j/binds", binds_json)],
         );
         play_lines(&instance.join(".socket2.sock"), events);
         Self { runtime_dir }
