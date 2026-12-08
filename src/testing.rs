@@ -11,9 +11,28 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::thread;
 
+use calloop::LoopHandle;
 use tempfile::TempDir;
 
 use crate::backend::hyprland::Sockets;
+use crate::core::Effect;
+use crate::daemon::Surface;
+
+/// A Popup surface that only records the effects applied to it.
+#[derive(Debug, Default)]
+pub struct RecordedSurface {
+    pub effects: Vec<Effect>,
+}
+
+impl Surface for RecordedSurface {
+    fn attach<D>(&mut self, _: &LoopHandle<'_, D>) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn apply(&mut self, effect: Effect) {
+        self.effects.push(effect);
+    }
+}
 
 /// Listens on `path`, accepts one client, writes each line followed by
 /// `\n`, then closes the connection, as a compositor that quits would.

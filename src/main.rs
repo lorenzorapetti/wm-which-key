@@ -1,11 +1,14 @@
 mod backend;
+mod core;
 mod daemon;
+mod popup;
 #[cfg(test)]
 mod testing;
 
 use std::process::ExitCode;
 
 use backend::hyprland::Sockets;
+use popup::WaylandPopup;
 
 fn main() -> ExitCode {
     let sockets = match Sockets::from_env() {
@@ -18,7 +21,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match daemon::run(sockets, &mut std::io::stderr()) {
+    let mut popup = match WaylandPopup::connect() {
+        Ok(popup) => popup,
+        Err(e) => {
+            eprintln!("wm-which-key: could not set up the Popup on Wayland: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match daemon::run(sockets, &mut popup, &mut std::io::stderr()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wm-which-key: {e}");
