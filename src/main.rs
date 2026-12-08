@@ -1,5 +1,30 @@
-fn main() {
-    println!("Hello, world!");
+mod backend;
+mod daemon;
+#[cfg(test)]
+mod testing;
+
+use std::process::ExitCode;
+
+use backend::hyprland::Sockets;
+
+fn main() -> ExitCode {
+    let sockets = match Sockets::from_env() {
+        Ok(sockets) => sockets,
+        Err(missing) => {
+            eprintln!(
+                "wm-which-key: {} is not set; is Hyprland running?",
+                missing.var
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match daemon::run(sockets, &mut std::io::stderr()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("wm-which-key: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

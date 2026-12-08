@@ -1,0 +1,99 @@
+//! Test doubles for compositor sockets.
+//!
+//! A fake compositor is a temp directory holding `UnixListener`s laid out
+//! the way the real compositor lays out its sockets. Each listener runs on
+//! its own thread and either plays recorded lines or answers one-shot
+//! requests.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use tempfile::TempDir;
+
+use crate::backend::hyprland::Sockets;
+
+/// Listens on `path`, accepts one client, writes each line followed by
+/// `\n`, then closes the connection, as a compositor that quits would.
+/// Lines are bytes, so a test can play what a compositor really sends,
+/// valid UTF-8 or not.
+pub fn play_lines(path: &Path, lines: &[impl AsRef<[u8]>]) {
+    let listener = bind(path);
+    let payload: Vec<u8> = lines
+        .iter()
+        .flat_map(|line| line.as_ref().iter().copied().chain(*b"\n"))
+        .collect();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept event client");
+        // The client may already be gone; that is its business.
+        let _ = stream.write_all(&payload);
+    });
+}
+
+/// Listens on `path` and answers one request per connection, the way
+/// Hyprland's request socket does: one read, one reply, then close.
+/// Requests without a recorded reply get `unknown request`.
+pub fn answer_requests(path: &Path, replies: &[(&str, &str)]) {
+    let listener = bind(path);
+    let replies: HashMap<String, String> = replies
+        .iter()
+        .map(|(request, reply)| (request.to_string(), reply.to_string()))
+        .collect();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0; 8192];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let reply = replies
+                .get(request.as_ref())
+                .map_or("unknown request", String::as_str);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+}
+
+fn bind(path: &Path) -> UnixListener {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    UnixListener::bind(path).unwrap_or_else(|e| panic!("bind {}: {e}", path.display()))
+}
+
+/// A fake Hyprland instance under a temp `XDG_RUNTIME_DIR`.
+pub struct FakeHyprland {
+    runtime_dir: TempDir,
+}
+
+impl FakeHyprland {
+    pub const SIGNATURE: &str = "fake_1700000000_1";
+
+    /// Starts a compositor whose request socket answers `submap` with
+    /// `current_submap` and whose event socket plays `events`, then closes.
+    pub fn start(current_submap: &str, events: &[impl AsRef<[u8]>]) -> Self {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let instance = Self::instance_dir(runtime_dir.path());
+        answer_requests(
+            &instance.join(".socket.sock"),
+            &[("submap", current_submap)],
+        );
+        play_lines(&instance.join(".socket2.sock"), events);
+        Self { runtime_dir }
+    }
+
+    fn instance_dir(runtime_dir: &Path) -> PathBuf {
+        runtime_dir.join("hypr").join(Self::SIGNATURE)
+    }
+
+    /// The sockets as the backend resolves them from the environment.
+    pub fn sockets(&self) -> Sockets {
+        Sockets::from_env_vars(|name| match name {
+            "XDG_RUNTIME_DIR" => Some(self.runtime_dir.path().as_os_str().to_owned()),
+            "HYPRLAND_INSTANCE_SIGNATURE" => Some(Self::SIGNATURE.into()),
+            _ => None,
+        })
+        .expect("fake environment is complete")
+    }
+}
