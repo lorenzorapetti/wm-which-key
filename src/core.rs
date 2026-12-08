@@ -1,46 +1,80 @@
 //! The daemon core: a pure state machine that turns backend events into
 //! what the Popup should do.
 
-use crate::backend::BackendEvent;
+use crate::backend::{BackendEvent, Bind};
+use crate::hint::{self, Hint};
 
 /// What the Popup should do in answer to an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Put the Popup on screen.
-    Show,
+    /// Put the Popup on screen listing these Hints, or redraw it with them
+    /// if it is already there.
+    Show(Vec<Hint>),
     /// Take the Popup off screen.
     Hide,
 }
 
-/// Tracks whether the Popup is shown.
+/// Tracks the Submap stack and the Binds, and whether the Popup is shown.
 #[derive(Debug, Default)]
 pub struct Core {
-    shown: bool,
+    /// The Submap stack, outermost first. Empty means the default layer.
+    stack: Vec<String>,
+    /// The latest effective Binds of every Submap.
+    binds: Vec<Bind>,
 }
 
 impl Core {
     /// Takes one backend event and returns the Popup's next step, if the
     /// event changes what it should be doing.
     pub fn handle(&mut self, event: &BackendEvent) -> Option<Effect> {
-        let BackendEvent::SubmapStackChanged(stack) = event else {
-            return None;
-        };
-        // An empty stack is the default layer, which has no Popup.
-        let shown = !stack.is_empty();
-        if shown == self.shown {
-            return None;
+        match event {
+            BackendEvent::SubmapStackChanged(stack) => {
+                if *stack == self.stack {
+                    return None;
+                }
+                let was_shown = self.shown();
+                self.stack = stack.clone();
+                if self.shown() {
+                    Some(self.show())
+                } else {
+                    was_shown.then_some(Effect::Hide)
+                }
+            }
+            BackendEvent::BindsChanged(binds) => {
+                self.binds = binds.clone();
+                self.shown().then(|| self.show())
+            }
         }
-        self.shown = shown;
-        Some(if shown { Effect::Show } else { Effect::Hide })
+    }
+
+    /// The Hints of the active Submap.
+    pub fn hints(&self) -> Vec<Hint> {
+        hint::hints(&self.stack, &self.binds)
+    }
+
+    /// An empty stack is the default layer, which has no Popup.
+    fn shown(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// Shows the active Submap's Hints.
+    fn show(&self) -> Effect {
+        Effect::Show(self.hints())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{Bind, Modifier};
 
     fn stack(names: &[&str]) -> BackendEvent {
         BackendEvent::SubmapStackChanged(names.iter().map(|name| name.to_string()).collect())
+    }
+
+    /// The Popup shown with no Hints.
+    fn shown() -> Effect {
+        Effect::Show(Vec::new())
     }
 
     /// The effects of feeding `events` to a fresh core, in order.
@@ -59,14 +93,14 @@ mod tests {
 
     #[test]
     fn entering_a_submap_shows_the_popup() {
-        assert_eq!(effects(&[stack(&[]), stack(&["resize"])]), [Effect::Show]);
+        assert_eq!(effects(&[stack(&[]), stack(&["resize"])]), [shown()]);
     }
 
     #[test]
     fn leaving_the_submap_hides_the_popup() {
         assert_eq!(
             effects(&[stack(&["resize"]), stack(&[])]),
-            [Effect::Show, Effect::Hide]
+            [shown(), Effect::Hide]
         );
     }
 
@@ -79,15 +113,60 @@ mod tests {
                 stack(&[]),
                 stack(&[]),
             ]),
-            [Effect::Show, Effect::Hide]
+            [shown(), Effect::Hide]
         );
     }
 
     #[test]
-    fn switching_between_submaps_keeps_the_popup_shown() {
+    fn switching_between_submaps_redraws_the_popup() {
         assert_eq!(
             effects(&[stack(&["resize"]), stack(&["layout"])]),
-            [Effect::Show]
+            [shown(), shown()]
+        );
+    }
+
+    fn bind(submap: &str, key: &str, description: Option<&str>) -> Bind {
+        Bind {
+            submap: submap.into(),
+            modifiers: vec![Modifier::Super],
+            key: key.into(),
+            description: description.map(Into::into),
+            action: "HL.Dispatcher(exec_cmd)".into(),
+        }
+    }
+
+    fn hint(label: &str, keys: &str) -> Hint {
+        Hint {
+            label: label.into(),
+            keys: keys.into(),
+        }
+    }
+
+    #[test]
+    fn entering_a_submap_shows_exactly_its_binds() {
+        let binds = BackendEvent::BindsChanged(vec![
+            bind("", "RETURN", Some("Terminal")),
+            bind("resize", "LEFT", Some("Resize Left")),
+            bind("layout", "H", Some("Horizontal")),
+            bind("resize", "X", None),
+        ]);
+
+        assert_eq!(
+            effects(&[binds, stack(&["resize"])]),
+            [Effect::Show(vec![
+                hint("Resize Left", "SUPER+LEFT"),
+                hint("HL.Dispatcher(exec_cmd)", "SUPER+X"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_change_of_binds_while_shown_redraws_the_popup() {
+        let binds = BackendEvent::BindsChanged(vec![bind("resize", "LEFT", Some("Left"))]);
+
+        assert_eq!(
+            effects(&[stack(&["resize"]), binds]),
+            [shown(), Effect::Show(vec![hint("Left", "SUPER+LEFT")])]
         );
     }
 

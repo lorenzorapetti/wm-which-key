@@ -25,13 +25,14 @@ use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_han
 
 use crate::core::Effect;
 use crate::daemon::Surface;
+use crate::hint::Hint;
+use crate::render::{self, Frame};
 
-/// The Popup's size in logical pixels, until it is sized by its content.
-const SIZE: (u32, u32) = (320, 200);
+/// The shm pool's first size in bytes, room for a 320x200 frame. It grows
+/// to fit larger frames.
+const POOL_SIZE: usize = 320 * 200 * 4;
 /// The gap between the Popup and the anchored edges of the output.
 const MARGIN: i32 = 12;
-/// The Popup's fill: Catppuccin Mocha base, as ARGB.
-const BACKGROUND: u32 = 0xff1e1e2e;
 /// The layer surface's namespace, for compositor rules.
 const NAMESPACE: &str = "wm-which-key";
 
@@ -56,8 +57,7 @@ impl WaylandPopup {
             CompositorState::bind(&globals, &qh).map_err(bind_error("wl_compositor"))?;
         let layer_shell = LayerShell::bind(&globals, &qh).map_err(bind_error("wlr layer shell"))?;
         let shm = Shm::bind(&globals, &qh).map_err(bind_error("wl_shm"))?;
-        let (width, height) = SIZE;
-        let pool = SlotPool::new((width * height * 4) as usize, &shm).map_err(io::Error::other)?;
+        let pool = SlotPool::new(POOL_SIZE, &shm).map_err(io::Error::other)?;
 
         let state = WaylandState {
             registry: RegistryState::new(&globals),
@@ -68,6 +68,8 @@ impl WaylandPopup {
             pool,
             qh,
             layer: None,
+            configured: false,
+            frame: None,
         };
         Ok(Self {
             state: Rc::new(RefCell::new(state)),
@@ -94,7 +96,7 @@ impl Surface for WaylandPopup {
     fn apply(&mut self, effect: Effect) {
         let mut state = self.state.borrow_mut();
         match effect {
-            Effect::Show => state.show(),
+            Effect::Show(hints) => state.show(&hints),
             Effect::Hide => state.hide(),
         }
     }
@@ -111,13 +113,26 @@ struct WaylandState {
     qh: QueueHandle<WaylandState>,
     /// The layer surface, while the Popup is shown.
     layer: Option<LayerSurface>,
+    /// Whether the compositor has configured the layer surface, so that a
+    /// buffer may be attached to it.
+    configured: bool,
+    /// The latest content, drawn on every configure.
+    frame: Option<Frame>,
 }
 
 impl WaylandState {
-    /// Creates the layer surface and makes the initial commit. It is drawn
-    /// once the compositor configures it.
-    fn show(&mut self) {
-        if self.layer.is_some() {
+    /// Renders `hints` and puts them on screen. A new layer surface is drawn
+    /// once the compositor configures it; one already configured is redrawn
+    /// at once.
+    fn show(&mut self, hints: &[Hint]) {
+        let frame = render::render(hints);
+        let size = (frame.width, frame.height);
+        self.frame = Some(frame);
+        if let Some(layer) = &self.layer {
+            layer.set_size(size.0, size.1);
+            if self.configured {
+                self.draw();
+            }
             return;
         }
         let surface = self.compositor.create_surface(&self.qh);
@@ -133,20 +148,25 @@ impl WaylandState {
         layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
         // Margins on edges that are not anchored are ignored.
         layer.set_margin(MARGIN, MARGIN, MARGIN, MARGIN);
-        layer.set_size(SIZE.0, SIZE.1);
+        layer.set_size(size.0, size.1);
         layer.commit();
         self.layer = Some(layer);
+        self.configured = false;
     }
 
     /// Destroys the layer surface, which unmaps it.
     fn hide(&mut self) {
         self.layer = None;
+        self.configured = false;
     }
 
-    /// Fills the layer surface with the background at `width` x `height`.
-    fn draw(&mut self, width: u32, height: u32) {
-        let Some(layer) = &self.layer else { return };
-        let (width, height) = (width as i32, height as i32);
+    /// Copies the frame into a new shm buffer and commits it to the layer
+    /// surface. The surface takes the frame's size.
+    fn draw(&mut self) {
+        let (Some(layer), Some(frame)) = (&self.layer, &self.frame) else {
+            return;
+        };
+        let (width, height) = (frame.width as i32, frame.height as i32);
         let buffer = self
             .pool
             .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888);
@@ -157,10 +177,7 @@ impl WaylandState {
                 return;
             }
         };
-        let pixel = BACKGROUND.to_le_bytes();
-        for chunk in canvas.as_chunks_mut::<4>().0 {
-            *chunk = pixel;
-        }
+        canvas[..frame.pixels.len()].copy_from_slice(&frame.pixels);
         let surface = layer.wl_surface();
         surface.damage_buffer(0, 0, width, height);
         if let Err(e) = buffer.attach_to(surface) {
@@ -176,7 +193,7 @@ impl LayerShellHandler for WaylandState {
         // The compositor took the surface away, for instance with its
         // output. It comes back on the next show.
         if self.layer.as_ref() == Some(layer) {
-            self.layer = None;
+            self.hide();
         }
     }
 
@@ -185,18 +202,16 @@ impl LayerShellHandler for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
         layer: &LayerSurface,
-        configure: LayerSurfaceConfigure,
+        _: LayerSurfaceConfigure,
         _: u32,
     ) {
         if self.layer.as_ref() != Some(layer) {
             return;
         }
-        // Zero means the compositor leaves the size to us.
-        let (width, height) = match configure.new_size {
-            (0, _) | (_, 0) => SIZE,
-            size => size,
-        };
-        self.draw(width, height);
+        // The Popup is anchored to one corner only, so the compositor
+        // leaves its size to the content.
+        self.configured = true;
+        self.draw();
     }
 }
 

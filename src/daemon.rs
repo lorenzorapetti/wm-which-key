@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use calloop::channel::{self, Event};
 use calloop::{EventLoop, LoopHandle};
 
-use crate::backend::{self, BackendEvent, Bind, hyprland::Sockets};
+use crate::backend::{self, BackendEvent, hyprland::Sockets};
 use crate::core::{Core, Effect};
 
 /// Where the Popup is drawn.
@@ -44,7 +44,6 @@ pub fn run(sockets: Sockets, surface: &mut impl Surface, log: &mut impl Write) -
         log,
         surface,
         core: Core::default(),
-        binds: Vec::new(),
         error: None,
     };
     event_loop.run(None, &mut state, |_| {})?;
@@ -57,8 +56,6 @@ struct State<'a, W, S> {
     log: &'a mut W,
     surface: &'a mut S,
     core: Core,
-    /// The latest effective Binds of every Submap.
-    binds: Vec<Bind>,
     error: Option<io::Error>,
 }
 
@@ -67,9 +64,8 @@ impl<W: Write, S: Surface> State<'_, W, S> {
         if let Some(effect) = self.core.handle(&event) {
             self.surface.apply(effect);
         }
-        match event {
-            BackendEvent::SubmapStackChanged(stack) => self.log_stack(&stack),
-            BackendEvent::BindsChanged(binds) => self.binds = binds,
+        if let BackendEvent::SubmapStackChanged(stack) = event {
+            self.log_stack(&stack);
         }
     }
 
@@ -84,22 +80,11 @@ impl<W: Write, S: Surface> State<'_, W, S> {
             return writeln!(self.log, "submap: (default)");
         };
         writeln!(self.log, "submap: {active}")?;
-        for bind in self.binds.iter().filter(|bind| &bind.submap == active) {
-            let label = bind.description.as_deref().unwrap_or(&bind.action);
-            writeln!(self.log, "  {}  {label}", combination(bind))?;
+        for hint in self.core.hints() {
+            writeln!(self.log, "  {}  {}", hint.keys, hint.label)?;
         }
         Ok(())
     }
-}
-
-/// The Bind's key combination in config notation, such as `SUPER+SHIFT+Q`.
-fn combination(bind: &Bind) -> String {
-    bind.modifiers
-        .iter()
-        .map(|modifier| modifier.name())
-        .chain([bind.key.as_str()])
-        .collect::<Vec<_>>()
-        .join("+")
 }
 
 #[cfg(test)]
@@ -172,6 +157,7 @@ mod tests {
 
         run(hyprland.sockets(), &mut surface, &mut Vec::new()).expect("clean exit on close");
 
-        assert_eq!(surface.effects, [Effect::Show, Effect::Hide, Effect::Show]);
+        let shown = Effect::Show(Vec::new());
+        assert_eq!(surface.effects, [shown.clone(), Effect::Hide, shown]);
     }
 }

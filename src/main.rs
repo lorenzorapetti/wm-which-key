@@ -1,7 +1,9 @@
 mod backend;
 mod core;
 mod daemon;
+mod hint;
 mod popup;
+mod render;
 #[cfg(test)]
 mod testing;
 
