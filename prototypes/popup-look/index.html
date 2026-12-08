@@ -1,0 +1,146 @@
+<!doctype html>
+<!--
+  PROTOTYPE — throwaway. Wayfinder ticket 05 "Popup look".
+  Question: how should the Popup lay out its Hints (columns vs grid, ordering, key notation,
+  "+" child-Submap Hints, Submap title, Breadcrumb)?
+  Plan: 4 structurally different Popup variants on one page, switchable via ?variant=,
+  over realistic data scenarios (?scenario=), key notations (?keys=) and exit-bind visibility (?exits=).
+  Open with: xdg-open prototypes/popup-look/index.html
+-->
+<html lang="en"><head><meta charset="utf-8"><title>PROTOTYPE · wm-which-key Popup look</title>
+<style>
+  :root{ --bg:#1e1e2e; --fg:#cdd6f4; --dim:#7f849c; --acc:#cba6f7; --key:#f9e2af; --sub:#89b4fa; --border:#45475a; --exit:#f38ba8;
+         --font:"Inter","Noto Sans",sans-serif; --mono:"JetBrains Mono","Fira Code",monospace; }
+  html,body{margin:0;height:100%;overflow:hidden;font-family:var(--font);}
+  /* fake desktop so the Popup is judged in context */
+  #desk{position:fixed;inset:0;background:linear-gradient(135deg,#2a2b3d,#11111b);}
+  .win{position:absolute;background:#181825;border:2px solid #313244;border-radius:10px;color:#585b70;font:13px var(--mono);padding:14px;box-sizing:border-box;overflow:hidden}
+  .win.focus{border-color:#cba6f7}
+  #bar{position:absolute;top:0;left:0;right:0;height:30px;background:#11111bdd;color:#a6adc8;font:12px var(--font);display:flex;align-items:center;padding:0 12px;gap:14px}
+  /* the Popup layer */
+  #popup{position:fixed;color:var(--fg);font-size:14px;}
+  .k{font-family:var(--mono);color:var(--key);white-space:pre}
+  .sub{color:var(--sub)}
+  .exit{color:var(--exit)}
+  .dim{color:var(--dim)}
+  /* switcher — NOT part of the design */
+  #switch{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#fff;color:#000;border-radius:999px;
+          box-shadow:0 4px 20px #0008;padding:6px 10px;display:flex;gap:10px;align-items:center;font:13px system-ui;z-index:99}
+  #switch button{border:0;background:#eee;border-radius:999px;padding:4px 10px;cursor:pointer;font:inherit}
+  #switch select{font:inherit}
+  #switch b{min-width:230px;text-align:center}
+  #state{position:fixed;top:40px;left:12px;background:#000c;color:#9f9;font:11px monospace;padding:8px;border-radius:6px;white-space:pre;z-index:98;max-width:360px}
+</style></head><body>
+<div id="desk">
+  <div id="bar"><span>1 2 <b style="color:#cba6f7">3</b> 4</span><span style="flex:1"></span><span>DP-1</span><span>21:14</span></div>
+  <div class="win focus" style="left:16px;top:46px;width:calc(55% - 24px);bottom:16px">~/code/rust/wm-which-key<br>$ cargo run<br>   Compiling wm-which-key v0.1.0</div>
+  <div class="win" style="left:55%;top:46px;right:16px;height:calc(50% - 38px)">firefox — docs.noctalia.dev</div>
+  <div class="win" style="left:55%;bottom:16px;right:16px;height:calc(50% - 38px)">notes.md</div>
+</div>
+<div id="popup"></div>
+<pre id="state"></pre>
+<div id="switch">
+  <button id="prev">←</button><b id="label"></b><button id="next">→</button>
+  <select id="scenario"></select>
+  <select id="keys"><option value="raw">SUPER+SHIFT+H</option><option value="sym">◆⇧h</option><option value="emacs">s-S-h</option><option value="caps">[◆][⇧][H] keycaps</option></select>
+  <label><input type="checkbox" id="exits"> exit binds</label>
+</div>
+<script>
+// ---------- data: Binds as the backend would hand them over (ticket 04 shape) ----------
+// kind: action | enters (target or null = unknown) | exits
+const B=(mods,key,label,kind="action",target)=>({mods,key,label,kind,target});
+const SCENARIOS={
+  resize:{name:"Hyprland · resize (small)",stack:["resize"],binds:[
+    B([],"h","Shrink width"),B([],"l","Grow width"),B([],"k","Shrink height"),B([],"j","Grow height"),
+    B(["SHIFT"],"h","Move left"),B(["SHIFT"],"l","Move right"),B([],"Escape","Exit","exits"),B([],"Return","Exit","exits")]},
+  launch:{name:"Hyprland · launch (children)",stack:["launch"],binds:[
+    B([],"t","Terminal"),B([],"b","Browser"),B([],"f","Files"),B([],"w","Web","enters","web"),B([],"s","Screenshot","enters","screenshot"),
+    B([],"e","Editor"),B([],"m","Music"),B([],"c","Calculator"),B([],"p","Password manager"),B([],"n","Notes"),
+    B(["SUPER"],"Return","Run prompt"),B([],"Escape","Exit","exits")]},
+  system:{name:"Hyprland · system (large, 24)",stack:["system"],binds:[
+    B([],"l","Lock"),B([],"s","Suspend"),B([],"r","Reboot"),B(["SHIFT"],"p","Power off"),B([],"o","Log out"),
+    B([],"w","Wi-Fi","enters","wifi"),B([],"b","Bluetooth","enters","bluetooth"),B([],"a","Audio output","enters","audio"),
+    B([],"d","Display","enters","display"),B([],"n","Night light toggle"),B([],"i","Idle inhibit toggle"),B([],"c","Clipboard history"),
+    B([],"x","Color picker"),B([],"v","VPN toggle"),B([],"m","Mute mic"),B(["SHIFT"],"m","Mute output"),B([],"plus","Volume up"),
+    B([],"minus","Volume down"),B([],"bracketright","Brightness up"),B([],"bracketleft","Brightness down"),
+    B([],"g","Game mode"),B([],"u","Updates"),B(["CTRL","ALT"],"Delete","Task manager"),B([],"F5","Reload config"),
+    B([],"Escape","Exit","exits"),B([],"q","Exit","exits")]},
+  nested:{name:"Umbriel · launch › web › ai (nested)",stack:["launch","web","ai"],binds:[
+    B([],"c","Claude"),B([],"g","Gemini"),B([],"p","Perplexity"),B([],"l","Local model","enters","ollama"),
+    B([],"BackSpace","Back","exits"),B([],"Escape","Exit all","exits")]},
+  degraded:{name:"Umbriel · no descriptions (degraded)",stack:["launch"],binds:[
+    B([],"t","exec kitty"),B([],"b","exec firefox --new-window"),B([],"f","exec nautilus ~"),
+    B([],"w","submap web","enters",null),B([],"s","submap screenshot","enters",null),
+    B([],"e","exec zeditor"),B([],"r","resizeactive -20 0"),B([],"Escape","submap reset","exits")]},
+};
+// ---------- key notation ----------
+const SYM={SUPER:"◆",SHIFT:"⇧",CTRL:"⌃",ALT:"⌥"}, EM={SUPER:"s",SHIFT:"S",CTRL:"C",ALT:"M"};
+const KEYNAME={Return:"↵",Escape:"Esc",BackSpace:"⌫",plus:"+",minus:"-",bracketright:"]",bracketleft:"[",Delete:"Del"};
+function fmt(b,mode){
+  const raw=b.key;
+  if(mode==="raw") return [...b.mods,raw.length===1?raw.toUpperCase():raw].join("+");
+  const k=KEYNAME[raw]??raw;
+  if(mode==="sym") return b.mods.map(m=>SYM[m]).join("")+k;
+  if(mode==="emacs") return [...b.mods.map(m=>EM[m]),KEYNAME[raw]&&raw.length>1?"<"+raw+">":k].join("-");
+  if(mode==="caps") return [...b.mods.map(m=>SYM[m]),k.length===1?k.toUpperCase():k].map(x=>'<span style="display:inline-block;min-width:1.1em;text-align:center;border:1px solid var(--border);border-bottom-width:3px;border-radius:5px;padding:0 5px;margin-right:2px;background:#313244;color:var(--key)">'+x+'</span>').join("");
+}
+const isHtml=m=>m==="caps";
+const keyHtml=(b,m)=>isHtml(m)?fmt(b,m):esc(fmt(b,m));
+const esc=s=>s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const labelHtml=b=>b.kind==="enters"&&b.target!==null?'<span class="sub">+'+esc(b.label)+'</span>':b.kind==="exits"?'<span class="exit">'+esc(b.label)+'</span>':esc(b.label);
+const sortKey=b=>(b.key.length===1?b.key.toLowerCase():"~"+b.key)+b.mods.length;
+
+// ---------- variants (each owns its whole layout) ----------
+const VARIANTS={
+ A:{name:"Single column, title header, config order", pos:{right:24,bottom:70}, render(sc,binds,m){
+   const crumb=sc.stack.slice(0,-1);
+   return '<div style="background:var(--bg);border:2px solid var(--acc);border-radius:12px;padding:12px 16px;min-width:220px;box-shadow:0 8px 30px #0007">'+
+    (crumb.length?'<div class="dim" style="font-size:11px">'+crumb.map(esc).join(" › ")+' ›</div>':'')+
+    '<div style="font-weight:700;color:var(--acc);margin-bottom:8px;font-size:15px">'+esc(sc.stack.at(-1))+'</div>'+
+    '<table style="border-spacing:0 3px">'+binds.map(b=>'<tr><td class="k" style="text-align:right;padding-right:14px">'+keyHtml(b,m)+'</td><td>'+labelHtml(b)+'</td></tr>').join("")+'</table></div>';
+ }},
+ B:{name:"Multi-column grid (wlr-which-key style), sorted by key", pos:{left:"50%",top:"50%",transform:"translate(-50%,-50%)"}, render(sc,binds,m){
+   const sorted=[...binds].sort((a,b)=>sortKey(a)<sortKey(b)?-1:1);
+   const cols=Math.max(1,Math.ceil(sorted.length/8));
+   return '<div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:14px 18px;box-shadow:0 8px 30px #0007">'+
+    '<div style="text-align:center;margin-bottom:10px;font-size:13px">'+sc.stack.map((s,i)=>i<sc.stack.length-1?'<span class="dim">'+esc(s)+' › </span>':'<b style="color:var(--acc)">'+esc(s)+'</b>').join("")+'</div>'+
+    '<div style="display:grid;grid-auto-flow:column;grid-template-rows:repeat('+Math.min(8,sorted.length)+',auto);grid-template-columns:repeat('+cols+',auto);column-gap:34px;row-gap:3px">'+
+    sorted.map(b=>'<div><span class="k">'+keyHtml(b,m)+'</span> <span class="dim">→</span> '+labelHtml(b)+'</div>').join("")+'</div></div>';
+ }},
+ C:{name:"Bottom strip (Emacs which-key), chips flow horizontally", pos:{left:0,right:0,bottom:0}, render(sc,binds,m){
+   return '<div style="background:var(--bg);border-top:2px solid var(--acc);padding:8px 14px 56px;display:flex;gap:16px;align-items:flex-start">'+
+    '<div style="flex:none;padding:3px 10px;border-radius:6px;background:var(--acc);color:var(--bg);font-weight:700">'+sc.stack.map(esc).join(" › ")+'</div>'+
+    '<div style="display:flex;flex-wrap:wrap;gap:6px 18px">'+binds.map(b=>'<span style="white-space:nowrap"><span class="k">'+keyHtml(b,m)+'</span> '+labelHtml(b)+'</span>').join("")+'</div></div>';
+ }},
+ D:{name:"Grouped sections (Submaps / Actions / Exit), breadcrumb chips", pos:{right:24,top:46}, render(sc,binds,m){
+   const groups=[["Submaps",binds.filter(b=>b.kind==="enters"&&b.target!==null)],["Actions",binds.filter(b=>b.kind==="action"||(b.kind==="enters"&&b.target===null))],["Exit",binds.filter(b=>b.kind==="exits")]].filter(g=>g[1].length);
+   const row=b=>'<div style="display:flex;justify-content:space-between;gap:24px;padding:2px 0"><span>'+(b.kind==="enters"&&b.target!==null?'<span class="sub">'+esc(b.label)+' ▸</span>':labelHtml(b))+'</span><span class="k">'+keyHtml(b,m)+'</span></div>';
+   return '<div style="background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:12px 16px;width:270px;box-shadow:0 8px 30px #0007">'+
+    '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px">'+sc.stack.map((s,i)=>'<span style="font-size:12px;padding:2px 8px;border-radius:999px;'+(i===sc.stack.length-1?'background:var(--acc);color:var(--bg);font-weight:700':'background:#313244;color:var(--dim)')+'">'+esc(s)+'</span>').join('<span class="dim">›</span>')+'</div>'+
+    groups.map(([t,bs])=>'<div class="dim" style="font-size:10px;letter-spacing:.1em;text-transform:uppercase;margin:6px 0 2px">'+t+'</div>'+[...bs].sort((a,b)=>sortKey(a)<sortKey(b)?-1:1).map(row).join("")).join("")+'</div>';
+ }},
+};
+// ---------- switcher ----------
+const P=new URLSearchParams(location.search), V=Object.keys(VARIANTS);
+const st={variant:P.get("variant")??"A",scenario:P.get("scenario")??"launch",keys:P.get("keys")??"raw",exits:P.get("exits")==="1"};
+const sel=document.getElementById("scenario");
+for(const [k,s] of Object.entries(SCENARIOS)) sel.add(new Option(s.name,k));
+function render(){
+  const v=VARIANTS[st.variant], sc=SCENARIOS[st.scenario];
+  const binds=sc.binds.filter(b=>st.exits||b.kind!=="exits");
+  const el=document.getElementById("popup"); el.removeAttribute("style");
+  Object.assign(el.style,Object.fromEntries(Object.entries(v.pos).map(([k,x])=>[k,typeof x==="number"?x+"px":x])));
+  el.innerHTML=v.render(sc,binds,st.keys);
+  document.getElementById("label").textContent=st.variant+" ("+v.name+")";
+  sel.value=st.scenario; document.getElementById("keys").value=st.keys; document.getElementById("exits").checked=st.exits;
+  history.replaceState(null,"","?variant="+st.variant+"&scenario="+st.scenario+"&keys="+st.keys+"&exits="+(st.exits?1:0));
+  document.getElementById("state").textContent=JSON.stringify({variant:st.variant,stack:sc.stack,keys:st.keys,exits:st.exits,hints:binds.length},null,1);
+}
+const step=d=>{st.variant=V[(V.indexOf(st.variant)+d+V.length)%V.length];render();};
+document.getElementById("prev").onclick=()=>step(-1); document.getElementById("next").onclick=()=>step(1);
+sel.onchange=e=>{st.scenario=e.target.value;render();};
+document.getElementById("keys").onchange=e=>{st.keys=e.target.value;render();};
+document.getElementById("exits").onchange=e=>{st.exits=e.target.checked;render();};
+addEventListener("keydown",e=>{if(e.target.closest("input,select,textarea,[contenteditable]"))return; if(e.key==="ArrowLeft")step(-1); if(e.key==="ArrowRight")step(1);});
+render();
+</script></body></html>
