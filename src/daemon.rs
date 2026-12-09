@@ -93,6 +93,7 @@ impl<W: Write, S: Surface> State<'_, W, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hint::{Chip, Model};
     use crate::testing::{FakeHyprland, RecordedSurface, binds_json, hypr_bind};
 
     #[test]
@@ -161,7 +162,18 @@ mod tests {
 
         run(hyprland.sockets(), &mut surface, &mut Vec::new()).expect("clean exit on close");
 
-        let shown = Effect::Show(Vec::new());
-        assert_eq!(surface.effects, [shown.clone(), Effect::Hide, shown]);
+        let shown = |name: &str| {
+            Effect::Show(Model {
+                breadcrumb: vec![Chip {
+                    name: name.into(),
+                    active: true,
+                }],
+                groups: Vec::new(),
+            })
+        };
+        assert_eq!(
+            surface.effects,
+            [shown("resize"), Effect::Hide, shown("layout")]
+        );
     }
 }

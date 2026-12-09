@@ -10,4 +10,4 @@
 
 **Override**: The user's correction to how one Bind appears as a Hint (its label, whether it is hidden, or whether it enters or exits a Submap), named by its Submap and key combination.
 
-**Breadcrumb**: The chain of enclosing Submaps shown in the Popup when the compositor nests Submaps inside one another.
+**Breadcrumb**: The chain of Submaps shown as the Popup's header, outermost first: one chip per Submap, the enclosing ones dim and the active one highlighted. Where the compositor does not nest Submaps it is a single chip.

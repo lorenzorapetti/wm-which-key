@@ -25,7 +25,7 @@ use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_han
 
 use crate::core::Effect;
 use crate::daemon::Surface;
-use crate::hint::Group;
+use crate::hint::Model;
 use crate::render::{self, Frame};
 
 /// The shm pool's first size in bytes, room for a 320x200 frame. It grows
@@ -96,7 +96,7 @@ impl Surface for WaylandPopup {
     fn apply(&mut self, effect: Effect) {
         let mut state = self.state.borrow_mut();
         match effect {
-            Effect::Show(groups) => state.show(&groups),
+            Effect::Show(model) => state.show(&model),
             Effect::Hide => state.hide(),
         }
     }
@@ -121,11 +121,11 @@ struct WaylandState {
 }
 
 impl WaylandState {
-    /// Renders `groups` and puts them on screen. A new layer surface is drawn
+    /// Renders `model` and puts it on screen. A new layer surface is drawn
     /// once the compositor configures it; one already configured is redrawn
     /// at once.
-    fn show(&mut self, groups: &[Group]) {
-        let frame = render::render(groups);
+    fn show(&mut self, model: &Model) {
+        let frame = render::render(model);
         let size = (frame.width, frame.height);
         self.frame = Some(frame);
         if let Some(layer) = &self.layer {

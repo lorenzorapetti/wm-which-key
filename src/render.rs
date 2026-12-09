@@ -2,7 +2,7 @@
 
 use pangocairo::{cairo, pango};
 
-use crate::hint::{Group, Heading};
+use crate::hint::{Chip, Group, Heading, Model};
 
 /// The text's font.
 const FONT: &str = "Sans 11";
@@ -28,6 +28,26 @@ const LABEL: Rgb = Rgb(0xcd, 0xd6, 0xf4);
 const SUBMAP: Rgb = Rgb(0xcb, 0xa6, 0xf7);
 /// The colour of labels that leave the Submap: Catppuccin Mocha red.
 const EXIT: Rgb = Rgb(0xf3, 0x8b, 0xa8);
+/// The Breadcrumb chips' font.
+const CHIP_FONT: &str = "Sans 9";
+/// The space between a chip's text and its left and right edges.
+const CHIP_PADDING_X: i32 = 8;
+/// The space between a chip's text and its top and bottom edges.
+const CHIP_PADDING_Y: i32 = 2;
+/// The space between a chip and the separator on either side of it.
+const CHIP_GAP: i32 = 6;
+/// What joins two chips.
+const CHIP_SEPARATOR: &str = "›";
+/// The active chip's fill: Catppuccin Mocha mauve.
+const CHIP_ACTIVE_FILL: Rgb = Rgb(0xcb, 0xa6, 0xf7);
+/// The active chip's text: Catppuccin Mocha base.
+const CHIP_ACTIVE_TEXT: Rgb = Rgb(0x1e, 0x1e, 0x2e);
+/// The enclosing chips' fill: Catppuccin Mocha surface 0.
+const CHIP_DIM_FILL: Rgb = Rgb(0x31, 0x32, 0x44);
+/// The enclosing chips' text: Catppuccin Mocha overlay 1.
+const CHIP_DIM_TEXT: Rgb = Rgb(0x7f, 0x84, 0x9c);
+/// The separators' colour: Catppuccin Mocha overlay 0.
+const CHIP_SEPARATOR_COLOUR: Rgb = Rgb(0x6c, 0x70, 0x86);
 /// The keycaps' font.
 const KEYCAP_FONT: &str = "Monospace 10";
 /// The space between two keycaps.
@@ -69,11 +89,18 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
-/// Draws the background and each group: a small uppercase heading, then
-/// one row per Hint, the label on the left and its keycaps right-aligned,
-/// into a frame just big enough to hold them.
-pub fn render(groups: &[Group]) -> Frame {
-    let lines = lay_out(groups);
+/// Draws the background, the Breadcrumb as a header of chips, then each
+/// group: a small uppercase heading, then one row per Hint, the label on
+/// the left and its keycaps right-aligned, into a frame just big enough to
+/// hold them.
+pub fn render(model: &Model) -> Frame {
+    // Layouts only need a context for its font options; a 1x1 image is
+    // enough to measure on, and they draw on any other context later.
+    let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
+        .expect("cairo allocates a 1x1 image");
+    let scratch = cairo::Context::new(&scratch).expect("cairo draws on its own image");
+    let header = Header::new(&scratch, &model.breadcrumb);
+    let lines = lay_out(&scratch, &model.groups);
     let rows = lines.iter().filter_map(|line| line.keys.as_ref());
     let label_width = lines
         .iter()
@@ -91,8 +118,16 @@ pub fn render(groups: &[Group]) -> Frame {
         .map(|line| line.label_width)
         .max()
         .unwrap_or(0);
-    let content_width = rows_width.max(headings_width);
-    let content_height: i32 = lines.iter().map(|line| line.gap_above + line.height).sum();
+    let header_width = header.as_ref().map_or(0, Header::width);
+    let content_width = rows_width.max(headings_width).max(header_width);
+    let lines_height: i32 = lines.iter().map(|line| line.gap_above + line.height).sum();
+    // The header, then a section's gap before the first group, if any.
+    let header_height = match &header {
+        Some(header) if !lines.is_empty() => header.height + SECTION_GAP,
+        Some(header) => header.height,
+        None => 0,
+    };
+    let content_height = header_height + lines_height;
     let width = content_width + 2 * PADDING;
     let height = content_height + 2 * PADDING;
 
@@ -103,7 +138,10 @@ pub fn render(groups: &[Group]) -> Frame {
         BACKGROUND.set_on(&cr);
         cr.paint().expect("cairo paints its own image");
 
-        let mut y = PADDING;
+        if let Some(header) = &header {
+            header.draw(&cr, PADDING, PADDING);
+        }
+        let mut y = PADDING + header_height;
         for line in &lines {
             y += line.gap_above;
             let label_y = y + (line.height - line.label_height) / 2;
@@ -144,22 +182,13 @@ struct Line {
     gap_above: i32,
 }
 
-/// Lays out each group's heading and its Hints' labels and keys, in order.
-fn lay_out(groups: &[Group]) -> Vec<Line> {
-    // Layouts only need a context for its font options; a 1x1 image is
-    // enough to measure on, and they draw on any other context later.
-    let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
-        .expect("cairo allocates a 1x1 image");
-    let cr = cairo::Context::new(&scratch).expect("cairo draws on its own image");
+/// Lays out each group's heading and its Hints' labels and keys, in order,
+/// measuring on `cr`.
+fn lay_out(cr: &cairo::Context, groups: &[Group]) -> Vec<Line> {
     let font = pango::FontDescription::from_string(FONT);
     let heading_font = pango::FontDescription::from_string(HEADING_FONT);
     let keycap_font = pango::FontDescription::from_string(KEYCAP_FONT);
-    let text = |text: &str, font: &pango::FontDescription| {
-        let layout = pangocairo::functions::create_layout(&cr);
-        layout.set_font_description(Some(font));
-        layout.set_text(text);
-        layout
-    };
+    let text = |text: &str, font: &pango::FontDescription| layout(cr, text, font);
 
     let mut lines = Vec::new();
     for (i, group) in groups.iter().enumerate() {
@@ -201,6 +230,117 @@ fn lay_out(groups: &[Group]) -> Vec<Line> {
         }
     }
     lines
+}
+
+/// `text` laid out in `font`, measured on `cr`.
+fn layout(cr: &cairo::Context, text: &str, font: &pango::FontDescription) -> pango::Layout {
+    let layout = pangocairo::functions::create_layout(cr);
+    layout.set_font_description(Some(font));
+    layout.set_text(text);
+    layout
+}
+
+/// The Breadcrumb laid out as a row of chips joined by separators, but not
+/// yet placed.
+struct Header {
+    /// The chips, outermost first.
+    chips: Vec<ChipLayout>,
+    /// The separator drawn between two chips.
+    separator: pango::Layout,
+    /// The space a separator takes between two chips, with its gaps, in
+    /// pixels.
+    separator_width: i32,
+    /// The chips' height in pixels.
+    height: i32,
+}
+
+/// One Breadcrumb chip, laid out but not yet placed.
+struct ChipLayout {
+    /// The Submap's name.
+    text: pango::Layout,
+    /// The chip's width in pixels.
+    width: i32,
+    /// Whether the chip is the active Submap's.
+    active: bool,
+}
+
+impl Header {
+    /// The header for `breadcrumb`, measured on `cr`, or none for an empty
+    /// one.
+    fn new(cr: &cairo::Context, breadcrumb: &[Chip]) -> Option<Self> {
+        if breadcrumb.is_empty() {
+            return None;
+        }
+        let font = pango::FontDescription::from_string(CHIP_FONT);
+        let chips: Vec<_> = breadcrumb
+            .iter()
+            .map(|chip| {
+                let text = layout(cr, &chip.name, &font);
+                let width = text.pixel_size().0 + 2 * CHIP_PADDING_X;
+                ChipLayout {
+                    text,
+                    width,
+                    active: chip.active,
+                }
+            })
+            .collect();
+        let text_height = chips.iter().map(|chip| chip.text.pixel_size().1).max();
+        let separator = layout(cr, CHIP_SEPARATOR, &font);
+        Some(Self {
+            chips,
+            separator_width: separator.pixel_size().0 + 2 * CHIP_GAP,
+            separator,
+            height: text_height.unwrap_or(0) + 2 * CHIP_PADDING_Y,
+        })
+    }
+
+    /// The chips' width with the separators between them, in pixels.
+    fn width(&self) -> i32 {
+        let chips: i32 = self.chips.iter().map(|chip| chip.width).sum();
+        chips + self.chips.len().saturating_sub(1) as i32 * self.separator_width
+    }
+
+    /// Draws the chips left to right from `x`, their tops at `y`.
+    fn draw(&self, cr: &cairo::Context, x: i32, y: i32) {
+        let mut x = x;
+        for (i, chip) in self.chips.iter().enumerate() {
+            if i > 0 {
+                let separator_height = self.separator.pixel_size().1;
+                cr.move_to(
+                    f64::from(x + CHIP_GAP),
+                    f64::from(y + (self.height - separator_height) / 2),
+                );
+                CHIP_SEPARATOR_COLOUR.set_on(cr);
+                pangocairo::functions::show_layout(cr, &self.separator);
+                x += self.separator_width;
+            }
+            let (fill, colour) = if chip.active {
+                (CHIP_ACTIVE_FILL, CHIP_ACTIVE_TEXT)
+            } else {
+                (CHIP_DIM_FILL, CHIP_DIM_TEXT)
+            };
+            // A pill: the radius is clamped to half the height.
+            rounded_rectangle(
+                cr,
+                f64::from(x),
+                f64::from(y),
+                f64::from(chip.width),
+                f64::from(self.height),
+                f64::from(self.height),
+            );
+            fill.set_on(cr);
+            cr.fill().expect("cairo fills on its own image");
+
+            let (text_width, text_height) = chip.text.pixel_size();
+            cr.move_to(
+                f64::from(x + (chip.width - text_width) / 2),
+                f64::from(y + (self.height - text_height) / 2),
+            );
+            colour.set_on(cr);
+            pangocairo::functions::show_layout(cr, &chip.text);
+            x += chip.width;
+        }
+    }
 }
 
 /// A Hint's keycaps, laid out but not yet placed: each one's text on a
@@ -245,6 +385,7 @@ impl Keycaps {
                 f64::from(y) + 0.5,
                 f64::from(*width - 1),
                 f64::from(self.height - 1),
+                KEYCAP_RADIUS,
             );
             KEYCAP_FILL.set_on(cr);
             cr.fill_preserve().expect("cairo fills on its own image");
@@ -264,10 +405,11 @@ impl Keycaps {
     }
 }
 
-/// Adds a rectangle with corners rounded by `KEYCAP_RADIUS` to the path.
-fn rounded_rectangle(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64) {
+/// Adds a rectangle with corners rounded by `radius`, at most half its
+/// width or height, to the path.
+fn rounded_rectangle(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
     use std::f64::consts::{FRAC_PI_2, PI};
-    let r = KEYCAP_RADIUS.min(width / 2.0).min(height / 2.0);
+    let r = radius.min(width / 2.0).min(height / 2.0);
     cr.new_sub_path();
     cr.arc(x + width - r, y + r, r, -FRAC_PI_2, 0.0);
     cr.arc(x + width - r, y + height - r, r, 0.0, FRAC_PI_2);
@@ -294,7 +436,7 @@ fn packed_pixels(surface: &cairo::ImageSurface) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hint::Hint;
+    use crate::hint::{Chip, Hint};
 
     fn hints(n: usize) -> Vec<Hint> {
         (0..n)
@@ -305,13 +447,28 @@ mod tests {
             .collect()
     }
 
+    fn chip(name: &str, active: bool) -> Chip {
+        Chip {
+            name: name.into(),
+            active,
+        }
+    }
+
     fn group(heading: Heading, hints: Vec<Hint>) -> Group {
         Group { heading, hints }
     }
 
-    /// One group of `n` Actions.
-    fn actions(n: usize) -> Vec<Group> {
-        vec![group(Heading::Actions, hints(n))]
+    /// A Popup with no Breadcrumb listing `groups`.
+    fn model(groups: Vec<Group>) -> Model {
+        Model {
+            breadcrumb: Vec::new(),
+            groups,
+        }
+    }
+
+    /// A Popup with no Breadcrumb listing one group of `n` Actions.
+    fn actions(n: usize) -> Model {
+        model(vec![group(Heading::Actions, hints(n))])
     }
 
     #[test]
@@ -341,12 +498,41 @@ mod tests {
     }
 
     #[test]
+    fn the_header_sits_above_the_groups() {
+        let groups = vec![group(Heading::Actions, hints(3))];
+        let bare = render(&Model {
+            breadcrumb: Vec::new(),
+            groups: groups.clone(),
+        });
+        let headed = render(&Model {
+            breadcrumb: vec![chip("a", false), chip("b", true)],
+            groups,
+        });
+
+        assert_eq!(headed.width, bare.width, "a short header keeps the width");
+        assert!(
+            headed.height > bare.height,
+            "{} vs {}",
+            headed.height,
+            bare.height
+        );
+        // Below the top padding, the bare frame's rows reappear at the
+        // bottom of the headed one, pushed down by the header.
+        let row = bare.width as usize * 4;
+        let below_padding = PADDING as usize * row;
+        assert!(
+            headed.pixels.ends_with(&bare.pixels[below_padding..]),
+            "the groups are drawn below the header, unchanged"
+        );
+    }
+
+    #[test]
     fn each_group_adds_a_heading() {
         let one_group = render(&actions(2)).height;
-        let two_groups = render(&[
+        let two_groups = render(&model(vec![
             group(Heading::Actions, hints(1)),
             group(Heading::Exit, hints(1)),
-        ])
+        ]))
         .height;
 
         assert!(one_group < two_groups, "{one_group} vs {two_groups}");

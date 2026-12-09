@@ -37,6 +37,42 @@ impl Heading {
     }
 }
 
+/// What the Popup shows: the Breadcrumb above the grouped Hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    /// One chip per Submap in the stack, outermost first.
+    pub breadcrumb: Vec<Chip>,
+    /// The active Submap's Hints, grouped by heading in listing order.
+    pub groups: Vec<Group>,
+}
+
+/// One Submap in the Breadcrumb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chip {
+    /// The Submap's name.
+    pub name: String,
+    /// Whether this is the active Submap, highlighted, rather than an
+    /// enclosing one, dimmed.
+    pub active: bool,
+}
+
+/// The Popup model for `stack`: its Breadcrumb, whose last chip is the
+/// active Submap, and the active Submap's grouped Hints.
+pub fn model(stack: &[String], binds: &[Bind]) -> Model {
+    let breadcrumb = stack
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Chip {
+            name: name.clone(),
+            active: i + 1 == stack.len(),
+        })
+        .collect();
+    Model {
+        breadcrumb,
+        groups: groups(stack, binds),
+    }
+}
+
 /// The Hints listed under one heading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {

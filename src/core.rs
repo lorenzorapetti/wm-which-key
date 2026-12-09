@@ -2,14 +2,14 @@
 //! what the Popup should do.
 
 use crate::backend::{BackendEvent, Bind};
-use crate::hint::{self, Group};
+use crate::hint::{self, Group, Model};
 
 /// What the Popup should do in answer to an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Put the Popup on screen listing these groups of Hints, or redraw it
-    /// with them if it is already there.
-    Show(Vec<Group>),
+    /// Put the Popup on screen showing this model, or redraw it with it if
+    /// it is already there.
+    Show(Model),
     /// Take the Popup off screen.
     Hide,
 }
@@ -57,9 +57,9 @@ impl Core {
         !self.stack.is_empty()
     }
 
-    /// Shows the active Submap's Hints.
+    /// Shows the Breadcrumb and the active Submap's Hints.
     fn show(&self) -> Effect {
-        Effect::Show(self.groups())
+        Effect::Show(hint::model(&self.stack, &self.binds))
     }
 }
 
@@ -67,15 +67,18 @@ impl Core {
 mod tests {
     use super::*;
     use crate::backend::{Bind, Kind, Modifier};
-    use crate::hint::{Heading, Hint};
+    use crate::hint::{Chip, Heading, Hint};
 
     fn stack(names: &[&str]) -> BackendEvent {
         BackendEvent::SubmapStackChanged(names.iter().map(|name| name.to_string()).collect())
     }
 
-    /// The Popup shown with no Hints.
-    fn shown() -> Effect {
-        Effect::Show(Vec::new())
+    /// The Popup shown in the single Submap `name`, with no Hints.
+    fn shown(name: &str) -> Effect {
+        Effect::Show(Model {
+            breadcrumb: vec![chip(name, true)],
+            groups: Vec::new(),
+        })
     }
 
     /// The effects of feeding `events` to a fresh core, in order.
@@ -94,14 +97,17 @@ mod tests {
 
     #[test]
     fn entering_a_submap_shows_the_popup() {
-        assert_eq!(effects(&[stack(&[]), stack(&["resize"])]), [shown()]);
+        assert_eq!(
+            effects(&[stack(&[]), stack(&["resize"])]),
+            [shown("resize")]
+        );
     }
 
     #[test]
     fn leaving_the_submap_hides_the_popup() {
         assert_eq!(
             effects(&[stack(&["resize"]), stack(&[])]),
-            [shown(), Effect::Hide]
+            [shown("resize"), Effect::Hide]
         );
     }
 
@@ -114,7 +120,7 @@ mod tests {
                 stack(&[]),
                 stack(&[]),
             ]),
-            [shown(), Effect::Hide]
+            [shown("resize"), Effect::Hide]
         );
     }
 
@@ -122,7 +128,7 @@ mod tests {
     fn switching_between_submaps_redraws_the_popup() {
         assert_eq!(
             effects(&[stack(&["resize"]), stack(&["layout"])]),
-            [shown(), shown()]
+            [shown("resize"), shown("layout")]
         );
     }
 
@@ -144,12 +150,16 @@ mod tests {
         }
     }
 
-    /// The Popup shown with `hints` as its only group, under Actions.
-    fn actions(hints: &[Hint]) -> Effect {
-        Effect::Show(vec![Group {
-            heading: Heading::Actions,
-            hints: hints.to_vec(),
-        }])
+    /// The Popup shown in the single Submap `name` with `hints` as its
+    /// only group, under Actions.
+    fn actions(name: &str, hints: &[Hint]) -> Effect {
+        Effect::Show(Model {
+            breadcrumb: vec![chip(name, true)],
+            groups: vec![Group {
+                heading: Heading::Actions,
+                hints: hints.to_vec(),
+            }],
+        })
     }
 
     #[test]
@@ -163,10 +173,13 @@ mod tests {
 
         assert_eq!(
             effects(&[binds, stack(&["resize"])]),
-            [actions(&[
-                hint("exec_cmd", &["◆", "X"]),
-                hint("Resize Left", &["◆", "LEFT"]),
-            ])]
+            [actions(
+                "resize",
+                &[
+                    hint("exec_cmd", &["◆", "X"]),
+                    hint("Resize Left", &["◆", "LEFT"]),
+                ]
+            )]
         );
     }
 
@@ -176,7 +189,42 @@ mod tests {
 
         assert_eq!(
             effects(&[stack(&["resize"]), binds]),
-            [shown(), actions(&[hint("Left", &["◆", "LEFT"])])]
+            [
+                shown("resize"),
+                actions("resize", &[hint("Left", &["◆", "LEFT"])])
+            ]
+        );
+    }
+
+    fn chip(name: &str, active: bool) -> Chip {
+        Chip {
+            name: name.into(),
+            active,
+        }
+    }
+
+    /// The Breadcrumb the Popup shows on entering `names`.
+    fn breadcrumb(names: &[&str]) -> Vec<Chip> {
+        match effects(&[stack(names)]).as_slice() {
+            [Effect::Show(model)] => model.breadcrumb.clone(),
+            effects => panic!("expected one Show, got {effects:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stack_of_one_gives_one_active_chip() {
+        assert_eq!(breadcrumb(&["resize"]), [chip("resize", true)]);
+    }
+
+    #[test]
+    fn a_stack_of_three_gives_two_dim_chips_then_the_active_one() {
+        assert_eq!(
+            breadcrumb(&["launch", "browser", "profile"]),
+            [
+                chip("launch", false),
+                chip("browser", false),
+                chip("profile", true),
+            ]
         );
     }
 
