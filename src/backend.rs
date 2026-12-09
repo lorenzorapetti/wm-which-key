@@ -44,11 +44,7 @@ impl Bind {
 /// What a Bind does to the Submap stack, which decides its Hint's group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
-    /// Enters another Submap.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Hyprland cannot tell; the Umbriel backend can")
-    )]
+    /// Enters another Submap. Hyprland cannot tell; an Override can.
     EntersSubmap,
     /// Leaves the active Submap.
     ExitsSubmap,

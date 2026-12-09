@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::backend::Modifier;
+use crate::backend::{Kind, Modifier};
 
 /// Every setting, each with its default.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -293,12 +293,57 @@ impl<'de> Deserialize<'de> for Written {
 
 /// The user's correction to how one Bind appears as a Hint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "WrittenOverride")]
 pub struct Override {
     /// The Hint's label, in place of the one made from the Bind.
     pub label: Option<String>,
     /// Whether the Hint is left out of the Popup.
     pub hide: bool,
+    /// What the Bind does, in place of what the backend made of it, which
+    /// moves the Hint to that kind's group.
+    pub kind: Option<Kind>,
+}
+
+/// An Override as written, where `kind` and `enters` are two keys for
+/// one setting.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WrittenOverride {
+    label: Option<String>,
+    hide: bool,
+    kind: Option<WrittenKind>,
+    /// The Submap the Bind enters. Only its presence matters: the Hint
+    /// moves to the Submaps group.
+    enters: Option<String>,
+}
+
+/// The kinds an Override's `kind` names; entering is written `enters`.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WrittenKind {
+    Exit,
+    Action,
+}
+
+impl TryFrom<WrittenOverride> for Override {
+    type Error = &'static str;
+
+    fn try_from(written: WrittenOverride) -> Result<Self, Self::Error> {
+        let kind = match (written.kind, written.enters) {
+            (Some(_), Some(_)) => {
+                return Err("an Override takes `kind` or `enters`, not both");
+            }
+            (Some(WrittenKind::Exit), None) => Some(Kind::ExitsSubmap),
+            (Some(WrittenKind::Action), None) => Some(Kind::Action),
+            (None, Some(_)) => Some(Kind::EntersSubmap),
+            (None, None) => None,
+        };
+        Ok(Self {
+            label: written.label,
+            hide: written.hide,
+            kind,
+        })
+    }
 }
 
 /// Each modifier as an Override's key combination names it, in keycap
@@ -716,8 +761,51 @@ mod tests {
             Some(&Override {
                 label: Some("Grow".into()),
                 hide: false,
+                kind: None,
             })
         );
+    }
+
+    #[test]
+    fn an_override_can_set_the_kind_of_its_hint() {
+        let config = parse(
+            "[submap.resize]\n\
+             \"SUPER+Q\" = { kind = \"exit\" }\n\
+             \"SUPER+A\" = { kind = \"action\" }\n\
+             \"SUPER+M\" = { enters = \"move\" }\n\
+             \"SUPER+L\" = { label = \"Grow\" }\n",
+        )
+        .unwrap();
+
+        let kind = |combo: &str| {
+            let combo = Combo::parse(combo).unwrap();
+            config.overrides.get("resize", &combo).unwrap().kind.clone()
+        };
+        assert_eq!(kind("SUPER+Q"), Some(Kind::ExitsSubmap));
+        assert_eq!(kind("SUPER+A"), Some(Kind::Action));
+        assert_eq!(kind("SUPER+M"), Some(Kind::EntersSubmap));
+        assert_eq!(kind("SUPER+L"), None);
+    }
+
+    #[test]
+    fn an_override_kind_must_be_exit_or_action() {
+        let error = parse("[submap.resize]\n\"SUPER+M\" = { kind = \"enters\" }\n").unwrap_err();
+
+        assert_eq!(error.line, Some(2), "{error}");
+    }
+
+    #[test]
+    fn an_override_with_both_kind_and_enters_is_an_error_on_its_line() {
+        let error = parse(
+            "[submap.resize]\n\
+             \"SUPER+L\" = { label = \"Grow\" }\n\
+             \"SUPER+M\" = { kind = \"exit\", enters = \"move\" }\n",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.line, Some(3), "{error}");
+        assert!(error.message.contains("kind"), "{error}");
+        assert!(error.message.contains("enters"), "{error}");
     }
 
     #[test]

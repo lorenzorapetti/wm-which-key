@@ -121,12 +121,19 @@ pub fn groups(
         .filter_map(|heading| {
             let hints: Vec<Hint> = binds
                 .iter()
-                .filter(|(bind, _)| Heading::of(&bind.kind) == heading)
+                .filter(|(bind, over)| Heading::of(kind(bind, *over)) == heading)
                 .map(|&(bind, over)| hint(bind, over))
                 .collect();
             (!hints.is_empty()).then_some(Group { heading, hints })
         })
         .collect()
+}
+
+/// What `bind` does, as its Override corrects it, which decides its
+/// Hint's group.
+fn kind<'a>(bind: &'a Bind, over: Option<&'a Override>) -> &'a Kind {
+    over.and_then(|over| over.kind.as_ref())
+        .unwrap_or(&bind.kind)
 }
 
 /// Where a Bind's Hint goes within its group: single-character keys by

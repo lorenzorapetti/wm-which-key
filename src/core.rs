@@ -518,6 +518,71 @@ mod tests {
         assert_eq!(core.take_warnings(), [] as [String; 0]);
     }
 
+    /// The headings of the Popup's groups, each with its labels.
+    fn headings(effect: Option<Effect>) -> Vec<(Heading, Vec<String>)> {
+        let Some(Effect::Show(model)) = effect else {
+            panic!("expected the Popup shown, got {effect:?}");
+        };
+        model
+            .groups
+            .into_iter()
+            .map(|group| {
+                let labels = group.hints.into_iter().map(|hint| hint.label).collect();
+                (group.heading, labels)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_override_of_kind_exit_moves_its_hint_to_the_exit_group() {
+        let mut core = overridden("[submap.resize]\n\"SUPER+Q\" = { kind = \"exit\" }\n");
+        core.handle(&BackendEvent::BindsChanged(vec![
+            bind("resize", "Q", Some("Quit")),
+            bind("resize", "L", Some("Grow")),
+        ]));
+
+        assert_eq!(
+            headings(core.handle(&stack(&["resize"]))),
+            [
+                (Heading::Actions, vec!["Grow".to_owned()]),
+                (Heading::Exit, vec!["Quit".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_override_of_kind_action_demotes_a_hyprland_exit_to_the_actions() {
+        let mut core = overridden("[submap.resize]\n\"SUPER+M\" = { kind = \"action\" }\n");
+        core.handle(&BackendEvent::BindsChanged(vec![Bind {
+            action: "HL.Dispatcher(submap)".into(),
+            kind: Kind::ExitsSubmap,
+            ..bind("resize", "M", Some("Move"))
+        }]));
+
+        assert_eq!(
+            headings(core.handle(&stack(&["resize"]))),
+            [(Heading::Actions, vec!["Move".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn an_override_that_enters_a_submap_moves_its_hint_to_the_submaps_group() {
+        let mut core = overridden("[submap.resize]\n\"SUPER+M\" = { enters = \"move\" }\n");
+        core.handle(&BackendEvent::BindsChanged(vec![
+            bind("resize", "M", Some("Move")),
+            bind("resize", "L", Some("Grow")),
+        ]));
+
+        // The renderer marks every Hint of the Submaps group with ▸.
+        assert_eq!(
+            headings(core.handle(&stack(&["resize"]))),
+            [
+                (Heading::Submaps, vec!["Move".to_owned()]),
+                (Heading::Actions, vec!["Grow".to_owned()]),
+            ]
+        );
+    }
+
     #[test]
     fn overrides_are_not_checked_before_the_binds_arrive() {
         let mut core = overridden("[submap.resize]\n\"SUPER+Z\" = { hide = true }\n");
