@@ -8,6 +8,11 @@ use crate::hint::{Chip, Group, Heading, Model};
 const FONT: &str = "Sans 11";
 /// The group headings' font, smaller than the text's.
 const HEADING_FONT: &str = "Sans Bold 8";
+/// The Popup's least width, padding included, in logical pixels.
+const MIN_WIDTH: i32 = 0;
+/// The Popup's greatest width, padding included, in logical pixels.
+/// Overlong labels are ellipsised to fit it.
+const MAX_WIDTH: i32 = 480;
 /// The space between the Popup's edge and its rows, in pixels.
 const PADDING: i32 = 12;
 /// The space between two rows, and between a heading and its first row.
@@ -36,6 +41,9 @@ const CHIP_PADDING_X: i32 = 8;
 const CHIP_PADDING_Y: i32 = 2;
 /// The space between a chip and the separator on either side of it.
 const CHIP_GAP: i32 = 6;
+/// The chip that stands for the enclosing Submaps cut from an overlong
+/// Breadcrumb.
+const CHIP_ELLIPSIS: &str = "…";
 /// What joins two chips.
 const CHIP_SEPARATOR: &str = "›";
 /// The active chip's fill: Catppuccin Mocha mauve.
@@ -92,15 +100,17 @@ pub struct Frame {
 /// Draws the background, the Breadcrumb as a header of chips, then each
 /// group: a small uppercase heading, then one row per Hint, the label on
 /// the left and its keycaps right-aligned, into a frame just big enough to
-/// hold them.
+/// hold them, between `MIN_WIDTH` and `MAX_WIDTH` wide. Labels too long
+/// for the maximum are ellipsised, and so is the Breadcrumb from the left;
+/// keycaps are never cut, so the widest ones may push past it.
 pub fn render(model: &Model) -> Frame {
     // Layouts only need a context for its font options; a 1x1 image is
     // enough to measure on, and they draw on any other context later.
     let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
         .expect("cairo allocates a 1x1 image");
     let scratch = cairo::Context::new(&scratch).expect("cairo draws on its own image");
-    let header = Header::new(&scratch, &model.breadcrumb);
-    let lines = lay_out(&scratch, &model.groups);
+    let mut header = Header::new(&scratch, &model.breadcrumb);
+    let mut lines = lay_out(&scratch, &model.groups);
     let rows = lines.iter().filter_map(|line| line.keys.as_ref());
     let label_width = lines
         .iter()
@@ -119,7 +129,16 @@ pub fn render(model: &Model) -> Frame {
         .max()
         .unwrap_or(0);
     let header_width = header.as_ref().map_or(0, Header::width);
-    let content_width = rows_width.max(headings_width).max(header_width);
+    let natural_width = rows_width.max(headings_width).max(header_width);
+    // Keycaps are never cut, so the widest ones may push past the maximum.
+    let content_width = ((natural_width + 2 * PADDING).clamp(MIN_WIDTH, MAX_WIDTH) - 2 * PADDING)
+        .max(keys_width.unwrap_or(0));
+    for line in &mut lines {
+        line.fit(content_width);
+    }
+    if let Some(header) = &mut header {
+        header.fit(&scratch, content_width);
+    }
     let lines_height: i32 = lines.iter().map(|line| line.gap_above + line.height).sum();
     // The header, then a section's gap before the first group, if any.
     let header_height = match &header {
@@ -180,6 +199,33 @@ struct Line {
     height: i32,
     /// The space above the line, in pixels.
     gap_above: i32,
+}
+
+impl Line {
+    /// Ellipsises the label at its end if the line is wider than `width`
+    /// pixels. The keycaps are never cut.
+    fn fit(&mut self, width: i32) {
+        let keys = self
+            .keys
+            .as_ref()
+            .map_or(0, |keys| keys.width() + COLUMN_GAP);
+        let room = (width - keys).max(0);
+        if self.label_width <= room {
+            return;
+        }
+        ellipsise(&self.label, room);
+        if self.label.pixel_size().0 > room {
+            // Not even `…` fits beside the keycaps.
+            self.label.set_text("");
+        }
+        (self.label_width, self.label_height) = self.label.pixel_size();
+    }
+}
+
+/// Cuts `layout`'s text with `…` at its end to fit `width` pixels.
+fn ellipsise(layout: &pango::Layout, width: i32) {
+    layout.set_width(width * pango::SCALE);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
 }
 
 /// Lays out each group's heading and its Hints' labels and keys, in order,
@@ -245,6 +291,8 @@ fn layout(cr: &cairo::Context, text: &str, font: &pango::FontDescription) -> pan
 struct Header {
     /// The chips, outermost first.
     chips: Vec<ChipLayout>,
+    /// The chips' font.
+    font: pango::FontDescription,
     /// The separator drawn between two chips.
     separator: pango::Layout,
     /// The space a separator takes between two chips, with its gaps, in
@@ -256,12 +304,38 @@ struct Header {
 
 /// One Breadcrumb chip, laid out but not yet placed.
 struct ChipLayout {
-    /// The Submap's name.
+    /// The Submap's name, or `CHIP_ELLIPSIS` for the enclosing Submaps cut
+    /// from an overlong Breadcrumb.
     text: pango::Layout,
     /// The chip's width in pixels.
     width: i32,
     /// Whether the chip is the active Submap's.
     active: bool,
+}
+
+impl ChipLayout {
+    /// A chip showing `text`, a Submap's name or `CHIP_ELLIPSIS`, laid out
+    /// in `font` on `cr`.
+    fn new(cr: &cairo::Context, font: &pango::FontDescription, text: &str, active: bool) -> Self {
+        let text = layout(cr, text, font);
+        let width = Self::width_around(&text);
+        Self {
+            text,
+            width,
+            active,
+        }
+    }
+
+    /// Ellipsises the text so the chip is at most `width` pixels wide.
+    fn fit(&mut self, width: i32) {
+        ellipsise(&self.text, (width - 2 * CHIP_PADDING_X).max(0));
+        self.width = Self::width_around(&self.text);
+    }
+
+    /// The width of a chip around `text`, in pixels.
+    fn width_around(text: &pango::Layout) -> i32 {
+        text.pixel_size().0 + 2 * CHIP_PADDING_X
+    }
 }
 
 impl Header {
@@ -274,20 +348,13 @@ impl Header {
         let font = pango::FontDescription::from_string(CHIP_FONT);
         let chips: Vec<_> = breadcrumb
             .iter()
-            .map(|chip| {
-                let text = layout(cr, &chip.name, &font);
-                let width = text.pixel_size().0 + 2 * CHIP_PADDING_X;
-                ChipLayout {
-                    text,
-                    width,
-                    active: chip.active,
-                }
-            })
+            .map(|chip| ChipLayout::new(cr, &font, &chip.name, chip.active))
             .collect();
         let text_height = chips.iter().map(|chip| chip.text.pixel_size().1).max();
         let separator = layout(cr, CHIP_SEPARATOR, &font);
         Some(Self {
             chips,
+            font,
             separator_width: separator.pixel_size().0 + 2 * CHIP_GAP,
             separator,
             height: text_height.unwrap_or(0) + 2 * CHIP_PADDING_Y,
@@ -296,8 +363,40 @@ impl Header {
 
     /// The chips' width with the separators between them, in pixels.
     fn width(&self) -> i32 {
-        let chips: i32 = self.chips.iter().map(|chip| chip.width).sum();
-        chips + self.chips.len().saturating_sub(1) as i32 * self.separator_width
+        Self::chips_width(&self.chips, self.separator_width)
+    }
+
+    /// The width of `chips` with `separator_width` between each two, in
+    /// pixels.
+    fn chips_width(chips: &[ChipLayout], separator_width: i32) -> i32 {
+        let widths: i32 = chips.iter().map(|chip| chip.width).sum();
+        widths + chips.len().saturating_sub(1) as i32 * separator_width
+    }
+
+    /// Shortens the header to `width` pixels if it is wider: the fewest
+    /// enclosing chips, from the left, become a single `…` chip, and if
+    /// even that is too wide, the last chip's name is ellipsised.
+    fn fit(&mut self, cr: &cairo::Context, width: i32) {
+        if self.width() <= width {
+            return;
+        }
+        let enclosing = self.chips.len() - 1;
+        if enclosing > 0 {
+            let ellipsis = ChipLayout::new(cr, &self.font, CHIP_ELLIPSIS, false);
+            // Cutting every enclosing chip is the last resort.
+            let fits = |cut: usize| {
+                let kept = Self::chips_width(&self.chips[cut..], self.separator_width);
+                ellipsis.width + self.separator_width + kept <= width
+            };
+            let cut = (1..enclosing).find(|&cut| fits(cut)).unwrap_or(enclosing);
+            self.chips.splice(..cut, [ellipsis]);
+        }
+        let overflow = self.width() - width;
+        if overflow <= 0 {
+            return;
+        }
+        let last = self.chips.last_mut().expect("a header has a chip");
+        last.fit(last.width - overflow);
     }
 
     /// Draws the chips left to right from `x`, their tops at `y`.
@@ -523,6 +622,122 @@ mod tests {
         assert!(
             headed.pixels.ends_with(&bare.pixels[below_padding..]),
             "the groups are drawn below the header, unchanged"
+        );
+    }
+
+    /// A Popup with no Breadcrumb listing one Action labelled `label`, on
+    /// `keys`.
+    fn one_action(label: &str, keys: &[&str]) -> Model {
+        actions_labelled(&[label], keys)
+    }
+
+    /// A Popup with no Breadcrumb listing one Action per label, all on
+    /// `keys`.
+    fn actions_labelled(labels: &[&str], keys: &[&str]) -> Model {
+        let hints = labels
+            .iter()
+            .map(|label| Hint {
+                label: (*label).to_owned(),
+                keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+            })
+            .collect();
+        model(vec![group(Heading::Actions, hints)])
+    }
+
+    #[test]
+    fn a_very_long_label_clamps_the_frame_to_the_max_width() {
+        let label = "Open the terminal ".repeat(20);
+
+        let frame = render(&one_action(&label, &["◆", "T"]));
+
+        assert_eq!(frame.width, MAX_WIDTH as u32);
+    }
+
+    #[test]
+    fn a_short_submap_is_narrower_than_a_long_one() {
+        let short = render(&actions_labelled(&["Copy", "Paste"], &["C"])).width;
+        let long = render(&actions_labelled(
+            &["Copy", "Move the focused window to the next monitor"],
+            &["C"],
+        ))
+        .width;
+
+        assert!(short < long, "{short} vs {long}");
+    }
+
+    /// The `n` rightmost columns of each of `frame`'s rows.
+    fn right_columns(frame: &Frame, n: usize) -> Vec<&[u8]> {
+        let row = frame.width as usize * 4;
+        frame
+            .pixels
+            .chunks(row)
+            .map(|pixels| &pixels[row - n * 4..])
+            .collect()
+    }
+
+    #[test]
+    fn an_ellipsised_label_leaves_the_keycaps_whole() {
+        let keys = ["◆", "⇧", "Return"];
+        let short = render(&one_action("Terminal", &keys));
+        let long = render(&one_action(&"Open the terminal ".repeat(20), &keys));
+
+        // The keycaps, their gap to the label and the padding, which hold
+        // nothing of the label even in the short row.
+        let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
+        let cr = cairo::Context::new(&scratch).unwrap();
+        let font = pango::FontDescription::from_string(KEYCAP_FONT);
+        let caps = Keycaps::new(keys.iter().map(|key| layout(&cr, key, &font)).collect());
+        let columns = (PADDING + caps.width() + COLUMN_GAP) as usize;
+        assert_eq!(short.height, long.height);
+        assert!(
+            right_columns(&short, columns) == right_columns(&long, columns),
+            "the keycaps are drawn the same next to a short and a long label"
+        );
+    }
+
+    #[test]
+    fn keycaps_wider_than_the_max_width_are_not_cut() {
+        let keys = ["Print"; 40];
+        let labelled = render(&one_action("Shot", &keys));
+        let unlabelled = render(&one_action("", &keys));
+
+        assert!(labelled.width > MAX_WIDTH as u32, "{}", labelled.width);
+        assert!(
+            labelled.pixels == unlabelled.pixels,
+            "a label with no room beside the keycaps is not drawn over them"
+        );
+    }
+
+    #[test]
+    fn enclosing_chips_too_wide_for_the_max_width_shorten_to_an_ellipsis() {
+        // A label long enough to clamp both Popups to the same width.
+        let groups = || {
+            vec![group(
+                Heading::Actions,
+                vec![Hint {
+                    label: "Resize the focused window ".repeat(20),
+                    keys: vec!["H".to_owned()],
+                }],
+            )]
+        };
+        let long_name = "a deeply nested Submap ".repeat(3);
+        let nested = render(&Model {
+            breadcrumb: vec![
+                chip(&long_name, false),
+                chip(&long_name, false),
+                chip("resize", true),
+            ],
+            groups: groups(),
+        });
+        let shortened = render(&Model {
+            breadcrumb: vec![chip(CHIP_ELLIPSIS, false), chip("resize", true)],
+            groups: groups(),
+        });
+
+        assert_eq!(nested.width, MAX_WIDTH as u32);
+        assert!(
+            nested.pixels == shortened.pixels,
+            "the enclosing chips are drawn as a single …"
         );
     }
 
