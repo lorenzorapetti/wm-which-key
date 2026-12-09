@@ -427,6 +427,8 @@ struct Header {
     separator_width: i32,
     /// The chips' height in pixels.
     height: i32,
+    /// How far below the chips' top their text's layouts start, in pixels.
+    text_top: f64,
 }
 
 /// One Breadcrumb chip, laid out but not yet placed.
@@ -483,13 +485,31 @@ impl Header {
             .collect();
         let text_height = chips.iter().map(|chip| chip.text.pixel_size().1).max();
         let separator = layout(cr, CHIP_SEPARATOR, &font);
+        let height = text_height.unwrap_or(0) + 2 * CHIP_PADDING_Y;
         Some(Self {
+            text_top: Self::text_top(cr, &font, height),
             chips,
             font,
             separator_width: separator.pixel_size().0 + 2 * CHIP_GAP,
             separator,
-            height: text_height.unwrap_or(0) + 2 * CHIP_PADDING_Y,
+            height,
         })
+    }
+
+    /// How far below the top of chips `height` pixels tall their text's
+    /// layouts in `font` start, measured on `cr`, so that the font's
+    /// x-height, from the top of a lowercase `x` down to the baseline, is
+    /// centred in them, with descenders hanging below. Centring the
+    /// layouts' logical boxes would leave lowercase text low, as they
+    /// hold the font's full ascent, and centring the text's ink would
+    /// leave it high, as descenders are light and outweighed by the
+    /// letters' bodies.
+    fn text_top(cr: &cairo::Context, font: &pango::FontDescription, height: i32) -> f64 {
+        // Unrounded, as a fractional scale shows a fraction of a pixel:
+        // `cr` measures with unhinted metrics.
+        let x_height = layout(cr, "x", font).extents().0;
+        let pixels = |units: i32| f64::from(units) / f64::from(pango::SCALE);
+        (f64::from(height) - pixels(x_height.height())) / 2.0 - pixels(x_height.y())
     }
 
     /// The chips' width with the separators between them, in pixels.
@@ -530,33 +550,13 @@ impl Header {
         last.fit(last.width - overflow);
     }
 
-    /// How far below the chips' top their text's layouts start, in
-    /// pixels, so that the ink of the chips' text is centred in them.
-    /// Centring the layouts' logical boxes instead would leave text low:
-    /// they hold the font's full ascent, well above lowercase letters.
-    fn text_offset(&self) -> f64 {
-        let (top, bottom) = self
-            .chips
-            .iter()
-            .map(|chip| chip.text.pixel_extents().0)
-            .filter(|ink| ink.height() > 0)
-            .fold((i32::MAX, i32::MIN), |(top, bottom), ink| {
-                (top.min(ink.y()), bottom.max(ink.y() + ink.height()))
-            });
-        if top > bottom {
-            // No ink, so nothing to centre.
-            return 0.0;
-        }
-        (f64::from(self.height) - f64::from(bottom - top)) / 2.0 - f64::from(top)
-    }
-
     /// Draws the chips left to right from `x`, their tops at `y`: the
     /// active one as a pill in `theme`'s Breadcrumb colours, the enclosing
     /// ones and the separators as dim text.
     fn draw(&self, cr: &cairo::Context, theme: &Theme, x: i32, y: i32) {
         // One top for every chip's text and the separators, so they share
         // a baseline.
-        let text_top = f64::from(y) + self.text_offset();
+        let text_top = f64::from(y) + self.text_top;
         let mut x = x;
         for (i, chip) in self.chips.iter().enumerate() {
             if i > 0 {
@@ -806,9 +806,10 @@ mod tests {
     }
 
     #[test]
-    fn the_active_chips_text_is_centred_in_its_pill_at_any_scale() {
+    fn the_x_height_is_centred_in_the_active_chips_pill_at_any_scale() {
+        // Lowercase `x`s span the x-height and nothing else.
         let model = Model {
-            breadcrumb: vec![chip("apps", true)],
+            breadcrumb: vec![chip("xxxxxxxx", true)],
             groups: vec![group(Heading::Actions, hints(1))],
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -819,7 +820,7 @@ mod tests {
             let (above, below) = (text_top - top, bottom - text_bottom);
             assert!(
                 above.abs_diff(below) <= 1,
-                "at {scale}x, {above} rows above the text and {below} below"
+                "at {scale}x, {above} rows above the x-height and {below} below"
             );
         }
     }
