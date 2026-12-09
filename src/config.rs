@@ -39,7 +39,7 @@ impl Default for General {
         Self {
             backend: None,
             delay_ms: 300,
-            anchor: Anchor::TopRight,
+            anchor: Anchor::BottomRight,
             margin: Margin::default(),
             show_exits: true,
         }
@@ -323,7 +323,7 @@ mod tests {
             General {
                 backend: None,
                 delay_ms: 300,
-                anchor: Anchor::TopRight,
+                anchor: Anchor::BottomRight,
                 margin: Margin {
                     top: 12,
                     right: 12,
