@@ -241,7 +241,7 @@ impl Fonts {
             heading: font(&theme.font_family, theme.heading_size, pango::Weight::Bold),
             keycap: font(
                 &theme.keycap_font_family,
-                theme.font_size,
+                theme.keycap_font_size,
                 pango::Weight::Normal,
             ),
         }

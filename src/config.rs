@@ -110,8 +110,10 @@ pub struct Theme {
     pub font_family: String,
     /// The family of keycaps.
     pub keycap_font_family: String,
-    /// The size of labels and keycaps, in points.
+    /// The size of labels and the Breadcrumb, in points.
     pub font_size: f64,
+    /// The size of the keycaps' text, in points.
+    pub keycap_font_size: f64,
     /// The Popup's least width, padding included.
     pub min_width: u32,
     /// The Popup's greatest width, padding included. Overlong labels are
@@ -170,6 +172,7 @@ impl Default for Theme {
             font_family: "sans-serif".into(),
             keycap_font_family: "monospace".into(),
             font_size: 11.0,
+            keycap_font_size: 10.0,
             min_width: 0,
             max_width: 480,
             padding: 12,
@@ -581,9 +584,10 @@ mod tests {
             (
                 theme.font_family.as_str(),
                 theme.keycap_font_family.as_str(),
-                theme.font_size
+                theme.font_size,
+                theme.keycap_font_size
             ),
-            ("sans-serif", "monospace", 11.0)
+            ("sans-serif", "monospace", 11.0, 10.0)
         );
         assert_eq!((theme.min_width, theme.max_width), (0, 480));
         assert_eq!(theme.keycap_gap, 3);
@@ -678,6 +682,7 @@ mod tests {
              font_family = \"Inter, sans-serif\"\n\
              keycap_font_family = \"JetBrains Mono\"\n\
              font_size = 12.5\n\
+             keycap_font_size = 9.5\n\
              min_width = 200\n\
              max_width = 600\n\
              padding = 16\n\
@@ -710,6 +715,7 @@ mod tests {
                 font_family: "Inter, sans-serif".into(),
                 keycap_font_family: "JetBrains Mono".into(),
                 font_size: 12.5,
+                keycap_font_size: 9.5,
                 min_width: 200,
                 max_width: 600,
                 padding: 16,
