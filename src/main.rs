@@ -12,6 +12,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use backend::Connection;
 use backend::hyprland::Sockets;
 use popup::WaylandPopup;
 
@@ -44,21 +45,28 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match backend {
-        config::Backend::Hyprland => {}
+    let connection = match backend {
+        config::Backend::Hyprland => match Sockets::from_env() {
+            Ok(sockets) => Connection::Hyprland(sockets),
+            Err(missing) => {
+                eprintln!(
+                    "wm-which-key: {} is not set; is Hyprland running?",
+                    missing.var
+                );
+                return ExitCode::FAILURE;
+            }
+        },
         config::Backend::Umbriel => {
-            eprintln!("wm-which-key: the Umbriel backend is not supported yet");
-            return ExitCode::FAILURE;
-        }
-    }
-    let sockets = match Sockets::from_env() {
-        Ok(sockets) => sockets,
-        Err(missing) => {
-            eprintln!(
-                "wm-which-key: {} is not set; is Hyprland running?",
-                missing.var
-            );
-            return ExitCode::FAILURE;
+            match backend::umbriel::socket_path(|name| std::env::var_os(name)) {
+                Some(socket) => Connection::Umbriel(socket),
+                None => {
+                    eprintln!(
+                        "wm-which-key: UMBRIEL_SOCKET is not set, nor are XDG_RUNTIME_DIR and \
+                         WAYLAND_DISPLAY; is Umbriel running?"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     };
     let mut popup =
@@ -70,7 +78,7 @@ fn main() -> ExitCode {
             }
         };
     match daemon::run(
-        sockets,
+        connection,
         config.general,
         config.overrides,
         &mut popup,

@@ -6,7 +6,7 @@
 //! requests.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -170,6 +170,54 @@ fn json_array(entries: &[String]) -> String {
 fn bind(path: &Path) -> UnixListener {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     UnixListener::bind(path).unwrap_or_else(|e| panic!("bind {}: {e}", path.display()))
+}
+
+/// A fake Umbriel IPC socket in a temp directory. It accepts one client,
+/// records the first line the client writes, then plays its event lines
+/// and closes the connection.
+pub struct FakeUmbriel {
+    /// Holds the socket; it is removed when the fake is dropped.
+    _dir: TempDir,
+    socket: PathBuf,
+    received: Arc<Mutex<Option<String>>>,
+}
+
+impl FakeUmbriel {
+    /// Starts a compositor whose socket answers the subscription with
+    /// `lines`, then closes.
+    pub fn start(lines: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("umbriel.sock");
+        let listener = bind(&socket);
+        let payload: Vec<u8> = lines
+            .iter()
+            .flat_map(|line| line.bytes().chain(*b"\n"))
+            .collect();
+        let received = Arc::new(Mutex::new(None));
+        let record = Arc::clone(&received);
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept Umbriel client");
+            let mut request = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut request);
+            *record.lock().unwrap() = Some(request);
+            let _ = (&stream).write_all(&payload);
+        });
+        Self {
+            _dir: dir,
+            socket,
+            received,
+        }
+    }
+
+    /// The path of the socket.
+    pub fn socket(&self) -> PathBuf {
+        self.socket.clone()
+    }
+
+    /// The first line the client wrote, with its newline, once it has.
+    pub fn received(&self) -> Option<String> {
+        self.received.lock().unwrap().clone()
+    }
 }
 
 /// A fake Hyprland instance under a temp `XDG_RUNTIME_DIR`.

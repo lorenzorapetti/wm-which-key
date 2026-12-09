@@ -7,7 +7,7 @@ use calloop::channel::{self, Event};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle};
 
-use crate::backend::{self, BackendEvent, hyprland::Sockets};
+use crate::backend::{BackendEvent, Connection};
 use crate::config::{General, Overrides};
 use crate::core::{Core, Effect, Tick};
 
@@ -28,14 +28,14 @@ pub trait Surface {
 /// Submap change, followed by the active Submap's Binds, read from memory,
 /// and a line for every warning.
 pub fn run(
-    sockets: Sockets,
+    connection: Connection,
     general: General,
     overrides: Overrides,
     surface: &mut impl Surface,
     log: &mut impl Write,
 ) -> io::Result<()> {
     let (tx, rx) = channel::channel();
-    let backend = backend::hyprland::spawn(sockets, tx)?;
+    let backend = connection.spawn(tx)?;
 
     let mut event_loop = EventLoop::<State<_, _>>::try_new()?;
     let signal = event_loop.get_signal();
@@ -139,7 +139,7 @@ mod tests {
 
     use super::*;
     use crate::hint::{Chip, Model};
-    use crate::testing::{FakeHyprland, RecordedSurface, binds_json, hypr_bind};
+    use crate::testing::{FakeHyprland, FakeUmbriel, RecordedSurface, binds_json, hypr_bind};
 
     #[test]
     fn logs_each_submap_change_and_returns_when_the_socket_closes() {
@@ -148,7 +148,7 @@ mod tests {
         let mut log = Vec::new();
 
         run(
-            hyprland.sockets(),
+            Connection::Hyprland(hyprland.sockets()),
             General::default(),
             Overrides::default(),
             &mut RecordedSurface::default(),
@@ -176,7 +176,7 @@ mod tests {
         let mut log = Vec::new();
 
         run(
-            hyprland.sockets(),
+            Connection::Hyprland(hyprland.sockets()),
             General::default(),
             Overrides::default(),
             &mut RecordedSurface::default(),
@@ -210,7 +210,7 @@ mod tests {
         let mut surface = RecordedSurface::default();
 
         run(
-            hyprland.sockets(),
+            Connection::Hyprland(hyprland.sockets()),
             delayed(0),
             Overrides::default(),
             &mut surface,
@@ -234,7 +234,7 @@ mod tests {
         let mut surface = RecordedSurface::default();
 
         run(
-            hyprland.sockets(),
+            Connection::Hyprland(hyprland.sockets()),
             delayed(20),
             Overrides::default(),
             &mut surface,
@@ -255,7 +255,7 @@ mod tests {
         let mut surface = RecordedSurface::default();
 
         run(
-            hyprland.sockets(),
+            Connection::Hyprland(hyprland.sockets()),
             delayed(100),
             Overrides::default(),
             &mut surface,
@@ -264,6 +264,56 @@ mod tests {
         .expect("clean exit on close");
 
         assert_eq!(surface.effects, []);
+    }
+
+    #[test]
+    fn an_umbriel_popup_shows_the_breadcrumb_before_any_binds() {
+        let umbriel = FakeUmbriel::start(&[
+            r#"{"event":"submap","data":null}"#,
+            r#"{"event":"submap","data":"launch"}"#,
+            r#"{"event":"submap","data":"web"}"#,
+            r#"{"event":"submap","data":"launch"}"#,
+            r#"{"event":"submap","data":null}"#,
+        ]);
+        let mut surface = RecordedSurface::default();
+
+        run(
+            Connection::Umbriel(umbriel.socket()),
+            delayed(0),
+            Overrides::default(),
+            &mut surface,
+            &mut Vec::new(),
+        )
+        .expect("clean exit on close");
+
+        assert_eq!(
+            surface.effects,
+            [
+                shown_in(&["launch"]),
+                shown_in(&["launch", "web"]),
+                shown_in(&["launch"]),
+                Effect::Hide,
+            ]
+        );
+    }
+
+    /// The Popup shown with the Breadcrumb `stack`, the last Submap
+    /// active, and no Hints.
+    fn shown_in(stack: &[&str]) -> Effect {
+        Effect::Show {
+            model: Model {
+                breadcrumb: stack
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| Chip {
+                        name: (*name).into(),
+                        active: i == stack.len() - 1,
+                    })
+                    .collect(),
+                groups: Vec::new(),
+            },
+            output: None,
+        }
     }
 
     /// The default settings, with the Popup shown `ms` after a Submap is

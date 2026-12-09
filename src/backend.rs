@@ -2,11 +2,36 @@
 //! thread and pushes standardised events to the main loop.
 
 pub mod hyprland;
+pub mod umbriel;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+
+use calloop::channel::Sender;
 
 use crate::config::{Backend, Combo};
+
+/// How to reach the compositor the daemon follows.
+#[derive(Debug, Clone)]
+pub enum Connection {
+    /// The sockets of one Hyprland instance.
+    Hyprland(hyprland::Sockets),
+    /// The path of Umbriel's IPC socket.
+    Umbriel(PathBuf),
+}
+
+impl Connection {
+    /// Connects to the compositor and starts its backend thread, which
+    /// sends events on `tx` until the compositor's socket closes.
+    pub fn spawn(self, tx: Sender<BackendEvent>) -> io::Result<JoinHandle<()>> {
+        match self {
+            Connection::Hyprland(sockets) => hyprland::spawn(sockets, tx),
+            Connection::Umbriel(socket) => umbriel::spawn(socket, tx),
+        }
+    }
+}
 
 /// No supported compositor was found in the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,15 +68,10 @@ pub fn detect(
     if var("UMBRIEL_SOCKET").is_some() {
         return Ok(Backend::Umbriel);
     }
-    if let (Some(runtime_dir), Some(display)) = (var("XDG_RUNTIME_DIR"), var("WAYLAND_DISPLAY")) {
-        let mut name = OsString::from("umbriel-");
-        name.push(display);
-        name.push(".sock");
-        if socket_exists(&Path::new(&runtime_dir).join(name)) {
-            return Ok(Backend::Umbriel);
-        }
+    match umbriel::socket_path(var) {
+        Some(socket) if socket_exists(&socket) => Ok(Backend::Umbriel),
+        _ => Err(NoCompositor),
     }
-    Err(NoCompositor)
 }
 
 /// What a backend reports. Each event carries the full current state.
