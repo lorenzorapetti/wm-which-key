@@ -1,6 +1,6 @@
 //! The Hint model: what the Popup lists for the active Submap.
 
-use crate::backend::{Bind, Kind};
+use crate::backend::{Bind, Kind, Modifier};
 
 /// The heading of a group of Hints. The order is the order the groups are
 /// listed in.
@@ -52,8 +52,9 @@ pub struct Hint {
     /// What the Bind does: the user's description, or else a name made
     /// from the compositor's own text for the action.
     pub label: String,
-    /// The key combination in config notation, such as `SUPER+SHIFT+Q`.
-    pub keys: String,
+    /// The key combination as keycaps in drawing order: one per modifier,
+    /// then the key, as in `◆ ⇧ Q`.
+    pub keys: Vec<String>,
 }
 
 /// The Hints of the active Submap, the last of `stack`, grouped by heading
@@ -92,7 +93,7 @@ fn sort_key(bind: &Bind) -> (bool, String, usize) {
 fn hint(bind: &Bind) -> Hint {
     Hint {
         label: label(bind),
-        keys: combination(bind),
+        keys: keycaps(bind),
     }
 }
 
@@ -117,20 +118,50 @@ fn label(bind: &Bind) -> String {
     bind.action.clone()
 }
 
-/// The Bind's key combination in config notation, such as `SUPER+SHIFT+Q`.
-fn combination(bind: &Bind) -> String {
+/// The Bind's keycaps: each modifier's symbol, then the key, a single
+/// character upper-cased and a named key shortened.
+fn keycaps(bind: &Bind) -> Vec<String> {
     bind.modifiers
         .iter()
-        .map(|modifier| modifier.name())
-        .chain([bind.key.as_str()])
-        .collect::<Vec<_>>()
-        .join("+")
+        .map(|&modifier| symbol(modifier).to_owned())
+        .chain([keycap(&bind.key)])
+        .collect()
+}
+
+/// A modifier's keycap.
+fn symbol(modifier: Modifier) -> &'static str {
+    match modifier {
+        Modifier::Super => "◆",
+        Modifier::Shift => "⇧",
+        Modifier::Ctrl => "⌃",
+        Modifier::Alt => "⌥",
+    }
+}
+
+/// A key's keycap. Compositors differ in how they case key names, so named
+/// keys are matched whatever their case.
+fn keycap(key: &str) -> String {
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return c.to_uppercase().collect();
+    }
+    let short = match key.to_lowercase().as_str() {
+        "return" => "↵",
+        "escape" => "Esc",
+        "backspace" => "⌫",
+        "delete" => "Del",
+        "plus" => "+",
+        "minus" => "-",
+        "bracketright" => "]",
+        "bracketleft" => "[",
+        _ => key,
+    };
+    short.to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Modifier;
 
     fn stack(active: &str) -> Vec<String> {
         vec![active.to_owned()]
@@ -306,6 +337,57 @@ mod tests {
         };
 
         assert_eq!(listed(&[described]), [group(Heading::Actions, &["Grow"])]);
+    }
+
+    /// The keycaps of the Hint for one Action Bind.
+    fn keycaps(modifiers: &[Modifier], key: &str) -> Vec<String> {
+        let groups = groups(&stack("resize"), &[bind(modifiers, key, "", Kind::Action)]);
+        groups[0].hints[0].keys.clone()
+    }
+
+    #[test]
+    fn each_modifier_and_the_key_get_a_keycap_with_single_characters_upper_cased() {
+        use Modifier::*;
+        assert_eq!(keycaps(&[Super, Shift], "h"), ["◆", "⇧", "H"]);
+        assert_eq!(keycaps(&[Ctrl, Alt], "x"), ["⌃", "⌥", "X"]);
+    }
+
+    #[test]
+    fn named_keys_are_shortened_whatever_their_case() {
+        let shown: Vec<Vec<String>> = [
+            "ESCAPE",
+            "Escape",
+            "RETURN",
+            "BackSpace",
+            "Delete",
+            "plus",
+            "minus",
+            "bracketright",
+            "BRACKETLEFT",
+        ]
+        .map(|key| keycaps(&[], key))
+        .into();
+
+        assert_eq!(
+            shown,
+            [
+                ["Esc"],
+                ["Esc"],
+                ["↵"],
+                ["⌫"],
+                ["Del"],
+                ["+"],
+                ["-"],
+                ["]"],
+                ["["]
+            ]
+        );
+    }
+
+    #[test]
+    fn other_named_keys_are_shown_as_they_are() {
+        assert_eq!(keycaps(&[], "LEFT"), ["LEFT"]);
+        assert_eq!(keycaps(&[], "code:10"), ["code:10"]);
     }
 
     #[test]

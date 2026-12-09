@@ -28,8 +28,22 @@ const LABEL: Rgb = Rgb(0xcd, 0xd6, 0xf4);
 const SUBMAP: Rgb = Rgb(0xcb, 0xa6, 0xf7);
 /// The colour of labels that leave the Submap: Catppuccin Mocha red.
 const EXIT: Rgb = Rgb(0xf3, 0x8b, 0xa8);
-/// The keys' colour: Catppuccin Mocha blue.
-const KEYS: Rgb = Rgb(0x89, 0xb4, 0xfa);
+/// The keycaps' font.
+const KEYCAP_FONT: &str = "Monospace 10";
+/// The space between two keycaps.
+const KEYCAP_GAP: i32 = 4;
+/// The space between a keycap's text and its left and right edges.
+const KEYCAP_PADDING_X: i32 = 5;
+/// The space between a keycap's text and its top and bottom edges.
+const KEYCAP_PADDING_Y: i32 = 1;
+/// The radius of a keycap's corners.
+const KEYCAP_RADIUS: f64 = 4.0;
+/// The keycaps' text colour: Catppuccin Mocha blue.
+const KEYCAP_TEXT: Rgb = Rgb(0x89, 0xb4, 0xfa);
+/// The keycaps' fill: Catppuccin Mocha surface 0.
+const KEYCAP_FILL: Rgb = Rgb(0x31, 0x32, 0x44);
+/// The keycaps' border: Catppuccin Mocha surface 1.
+const KEYCAP_BORDER: Rgb = Rgb(0x45, 0x47, 0x5a);
 
 /// An opaque colour, one byte per channel.
 #[derive(Clone, Copy)]
@@ -56,8 +70,8 @@ pub struct Frame {
 }
 
 /// Draws the background and each group: a small uppercase heading, then
-/// one row per Hint, the label on the left and its keys on the right, into
-/// a frame just big enough to hold them.
+/// one row per Hint, the label on the left and its keycaps right-aligned,
+/// into a frame just big enough to hold them.
 pub fn render(groups: &[Group]) -> Frame {
     let lines = lay_out(groups);
     let rows = lines.iter().filter_map(|line| line.keys.as_ref());
@@ -66,7 +80,7 @@ pub fn render(groups: &[Group]) -> Frame {
         .filter(|line| line.keys.is_some())
         .map(|line| line.label_width)
         .max();
-    let keys_width = rows.map(|keys| keys.pixel_size().0).max();
+    let keys_width = rows.map(Keycaps::width).max();
     let rows_width = match (label_width, keys_width) {
         (Some(label), Some(keys)) => label + COLUMN_GAP + keys,
         _ => 0,
@@ -92,14 +106,13 @@ pub fn render(groups: &[Group]) -> Frame {
         let mut y = PADDING;
         for line in &lines {
             y += line.gap_above;
-            cr.move_to(f64::from(PADDING), f64::from(y));
+            let label_y = y + (line.height - line.label_height) / 2;
+            cr.move_to(f64::from(PADDING), f64::from(label_y));
             line.colour.set_on(&cr);
             pangocairo::functions::show_layout(&cr, &line.label);
             if let Some(keys) = &line.keys {
-                let keys_width = keys.pixel_size().0;
-                cr.move_to(f64::from(width - PADDING - keys_width), f64::from(y));
-                KEYS.set_on(&cr);
-                pangocairo::functions::show_layout(&cr, keys);
+                let keys_y = y + (line.height - keys.height) / 2;
+                keys.draw(&cr, width - PADDING - keys.width(), keys_y);
             }
             y += line.height;
         }
@@ -119,10 +132,12 @@ struct Line {
     /// The heading, or the Hint's label.
     label: pango::Layout,
     colour: Rgb,
-    /// The Hint's keys; a heading has none.
-    keys: Option<pango::Layout>,
+    /// The Hint's keycaps; a heading has none.
+    keys: Option<Keycaps>,
     /// The label's width in pixels.
     label_width: i32,
+    /// The label's height in pixels.
+    label_height: i32,
     /// The line's height in pixels.
     height: i32,
     /// The space above the line, in pixels.
@@ -138,6 +153,7 @@ fn lay_out(groups: &[Group]) -> Vec<Line> {
     let cr = cairo::Context::new(&scratch).expect("cairo draws on its own image");
     let font = pango::FontDescription::from_string(FONT);
     let heading_font = pango::FontDescription::from_string(HEADING_FONT);
+    let keycap_font = pango::FontDescription::from_string(KEYCAP_FONT);
     let text = |text: &str, font: &pango::FontDescription| {
         let layout = pangocairo::functions::create_layout(&cr);
         layout.set_font_description(Some(font));
@@ -154,6 +170,7 @@ fn lay_out(groups: &[Group]) -> Vec<Line> {
             colour: HEADING,
             keys: None,
             label_width,
+            label_height: height,
             height,
             gap_above: if i == 0 { 0 } else { SECTION_GAP },
         });
@@ -164,20 +181,99 @@ fn lay_out(groups: &[Group]) -> Vec<Line> {
         };
         for hint in &group.hints {
             let label = text(&format!("{}{mark}", hint.label), &font);
-            let keys = text(&hint.keys, &font);
+            let keys = Keycaps::new(
+                hint.keys
+                    .iter()
+                    .map(|keycap| text(keycap, &keycap_font))
+                    .collect(),
+            );
             let (label_width, label_height) = label.pixel_size();
-            let keys_height = keys.pixel_size().1;
+            let height = label_height.max(keys.height);
             lines.push(Line {
                 label,
                 colour,
                 keys: Some(keys),
                 label_width,
-                height: label_height.max(keys_height),
+                label_height,
+                height,
                 gap_above: ROW_GAP,
             });
         }
     }
     lines
+}
+
+/// A Hint's keycaps, laid out but not yet placed: each one's text on a
+/// rounded, bordered cap, at least as wide as it is tall.
+struct Keycaps {
+    /// Each keycap's text and the cap's width in pixels, in drawing order.
+    caps: Vec<(pango::Layout, i32)>,
+    /// The caps' height in pixels.
+    height: i32,
+}
+
+impl Keycaps {
+    /// Caps for `texts`, each laid out in the keycap font.
+    fn new(texts: Vec<pango::Layout>) -> Self {
+        let text_height = texts.iter().map(|text| text.pixel_size().1).max();
+        let height = text_height.unwrap_or(0) + 2 * KEYCAP_PADDING_Y;
+        let caps = texts
+            .into_iter()
+            .map(|text| {
+                let width = (text.pixel_size().0 + 2 * KEYCAP_PADDING_X).max(height);
+                (text, width)
+            })
+            .collect();
+        Self { caps, height }
+    }
+
+    /// The caps' width with the gaps between them, in pixels.
+    fn width(&self) -> i32 {
+        let caps: i32 = self.caps.iter().map(|(_, width)| width).sum();
+        let gaps = self.caps.len().saturating_sub(1) as i32 * KEYCAP_GAP;
+        caps + gaps
+    }
+
+    /// Draws the caps left to right from `x`, their tops at `y`.
+    fn draw(&self, cr: &cairo::Context, x: i32, y: i32) {
+        let mut x = x;
+        for (text, width) in &self.caps {
+            // Half a pixel in, so the 1-pixel border lands on whole pixels.
+            rounded_rectangle(
+                cr,
+                f64::from(x) + 0.5,
+                f64::from(y) + 0.5,
+                f64::from(*width - 1),
+                f64::from(self.height - 1),
+            );
+            KEYCAP_FILL.set_on(cr);
+            cr.fill_preserve().expect("cairo fills on its own image");
+            KEYCAP_BORDER.set_on(cr);
+            cr.set_line_width(1.0);
+            cr.stroke().expect("cairo strokes on its own image");
+
+            let (text_width, text_height) = text.pixel_size();
+            cr.move_to(
+                f64::from(x + (width - text_width) / 2),
+                f64::from(y + (self.height - text_height) / 2),
+            );
+            KEYCAP_TEXT.set_on(cr);
+            pangocairo::functions::show_layout(cr, text);
+            x += width + KEYCAP_GAP;
+        }
+    }
+}
+
+/// Adds a rectangle with corners rounded by `KEYCAP_RADIUS` to the path.
+fn rounded_rectangle(cr: &cairo::Context, x: f64, y: f64, width: f64, height: f64) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let r = KEYCAP_RADIUS.min(width / 2.0).min(height / 2.0);
+    cr.new_sub_path();
+    cr.arc(x + width - r, y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(x + width - r, y + height - r, r, 0.0, FRAC_PI_2);
+    cr.arc(x + r, y + height - r, r, FRAC_PI_2, PI);
+    cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
+    cr.close_path();
 }
 
 /// The image's rows without cairo's stride padding.
@@ -204,7 +300,7 @@ mod tests {
         (0..n)
             .map(|i| Hint {
                 label: format!("Action {i}"),
-                keys: format!("SUPER+{i}"),
+                keys: vec!["◆".to_owned(), i.to_string()],
             })
             .collect()
     }

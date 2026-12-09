@@ -54,16 +54,3 @@ pub enum Modifier {
     Ctrl,
     Alt,
 }
-
-impl Modifier {
-    /// The modifier's name in key-combination notation, as in
-    /// `SUPER+SHIFT+Q`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Modifier::Super => "SUPER",
-            Modifier::Shift => "SHIFT",
-            Modifier::Ctrl => "CTRL",
-            Modifier::Alt => "ALT",
-        }
-    }
-}

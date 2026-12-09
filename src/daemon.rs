@@ -83,7 +83,7 @@ impl<W: Write, S: Surface> State<'_, W, S> {
         for group in self.core.groups() {
             writeln!(self.log, "  {}", group.heading.text())?;
             for hint in &group.hints {
-                writeln!(self.log, "    {}  {}", hint.keys, hint.label)?;
+                writeln!(self.log, "    {}  {}", hint.keys.join(" "), hint.label)?;
             }
         }
         Ok(())
@@ -139,9 +139,9 @@ mod tests {
             "submap: (default)\n\
              submap: resize\n\
              \x20 Actions\n\
-             \x20   SUPER+SHIFT+Q  Kill\n\
+             \x20   ◆ ⇧ Q  Kill\n\
              \x20   LEFT  Resize Left\n\
-             \x20   CTRL+code:36  exec_cmd\n\
+             \x20   ⌃ code:36  exec_cmd\n\
              submap: (default)\n"
         );
     }

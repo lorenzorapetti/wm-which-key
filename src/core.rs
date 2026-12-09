@@ -137,10 +137,10 @@ mod tests {
         }
     }
 
-    fn hint(label: &str, keys: &str) -> Hint {
+    fn hint(label: &str, keys: &[&str]) -> Hint {
         Hint {
             label: label.into(),
-            keys: keys.into(),
+            keys: keys.iter().map(|&key| key.into()).collect(),
         }
     }
 
@@ -164,8 +164,8 @@ mod tests {
         assert_eq!(
             effects(&[binds, stack(&["resize"])]),
             [actions(&[
-                hint("exec_cmd", "SUPER+X"),
-                hint("Resize Left", "SUPER+LEFT"),
+                hint("exec_cmd", &["◆", "X"]),
+                hint("Resize Left", &["◆", "LEFT"]),
             ])]
         );
     }
@@ -176,7 +176,7 @@ mod tests {
 
         assert_eq!(
             effects(&[stack(&["resize"]), binds]),
-            [shown(), actions(&[hint("Left", "SUPER+LEFT")])]
+            [shown(), actions(&[hint("Left", &["◆", "LEFT"])])]
         );
     }
 
