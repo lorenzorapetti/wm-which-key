@@ -530,18 +530,37 @@ impl Header {
         last.fit(last.width - overflow);
     }
 
+    /// How far below the chips' top their text's layouts start, in
+    /// pixels, so that the ink of the chips' text is centred in them.
+    /// Centring the layouts' logical boxes instead would leave text low:
+    /// they hold the font's full ascent, well above lowercase letters.
+    fn text_offset(&self) -> f64 {
+        let (top, bottom) = self
+            .chips
+            .iter()
+            .map(|chip| chip.text.pixel_extents().0)
+            .filter(|ink| ink.height() > 0)
+            .fold((i32::MAX, i32::MIN), |(top, bottom), ink| {
+                (top.min(ink.y()), bottom.max(ink.y() + ink.height()))
+            });
+        if top > bottom {
+            // No ink, so nothing to centre.
+            return 0.0;
+        }
+        (f64::from(self.height) - f64::from(bottom - top)) / 2.0 - f64::from(top)
+    }
+
     /// Draws the chips left to right from `x`, their tops at `y`: the
     /// active one as a pill in `theme`'s Breadcrumb colours, the enclosing
     /// ones and the separators as dim text.
     fn draw(&self, cr: &cairo::Context, theme: &Theme, x: i32, y: i32) {
+        // One top for every chip's text and the separators, so they share
+        // a baseline.
+        let text_top = f64::from(y) + self.text_offset();
         let mut x = x;
         for (i, chip) in self.chips.iter().enumerate() {
             if i > 0 {
-                let separator_height = self.separator.pixel_size().1;
-                cr.move_to(
-                    f64::from(x + CHIP_GAP),
-                    f64::from(y + (self.height - separator_height) / 2),
-                );
+                cr.move_to(f64::from(x + CHIP_GAP), text_top);
                 set_colour(cr, theme.dim_color);
                 pangocairo::functions::show_layout(cr, &self.separator);
                 x += self.separator_width;
@@ -563,11 +582,8 @@ impl Header {
                 theme.dim_color
             };
 
-            let (text_width, text_height) = chip.text.pixel_size();
-            cr.move_to(
-                f64::from(x + (chip.width - text_width) / 2),
-                f64::from(y + (self.height - text_height) / 2),
-            );
+            let text_width = chip.text.pixel_size().0;
+            cr.move_to(f64::from(x + (chip.width - text_width) / 2), text_top);
             set_colour(cr, text_colour);
             pangocairo::functions::show_layout(cr, &chip.text);
             x += chip.width;
@@ -758,6 +774,54 @@ mod tests {
             scaled.pixels.len(),
             (scaled.buffer_width * scaled.buffer_height * 4) as usize
         );
+    }
+
+    /// The rows of `frame` holding the default theme's active chip fill,
+    /// and among them those with the chip's text on it, first to last.
+    fn pill_and_text_rows(frame: &Frame) -> ((usize, usize), (usize, usize)) {
+        let theme = Theme::default();
+        let width = frame.buffer_width as usize;
+        let pixel = |x: usize, y: usize| {
+            let i = (y * width + x) * 4;
+            (frame.pixels[i + 2], frame.pixels[i + 1], frame.pixels[i])
+        };
+        let fill = theme.breadcrumb_active_bg;
+        let fill = (fill.r, fill.g, fill.b);
+        let rows = frame.buffer_height as usize;
+        let pill: Vec<usize> = (0..rows)
+            .filter(|&y| (0..width).any(|x| pixel(x, y) == fill))
+            .collect();
+        let (top, bottom) = (pill[0], pill[pill.len() - 1]);
+        // Inside the pill's straight sides, clear of its rounded ends.
+        let middle = (top + bottom) / 2;
+        let columns: Vec<usize> = (0..width).filter(|&x| pixel(x, middle) == fill).collect();
+        let ends = bottom - top;
+        let inside = columns[0] + ends / 2..columns[columns.len() - 1] - ends / 2;
+        let text: Vec<usize> = pill
+            .iter()
+            .copied()
+            .filter(|&y| inside.clone().any(|x| pixel(x, y) != fill))
+            .collect();
+        ((top, bottom), (text[0], text[text.len() - 1]))
+    }
+
+    #[test]
+    fn the_active_chips_text_is_centred_in_its_pill_at_any_scale() {
+        let model = Model {
+            breadcrumb: vec![chip("apps", true)],
+            groups: vec![group(Heading::Actions, hints(1))],
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let frame = render(&model, &Theme::default(), None, scale);
+
+            let ((top, bottom), (text_top, text_bottom)) = pill_and_text_rows(&frame);
+
+            let (above, below) = (text_top - top, bottom - text_bottom);
+            assert!(
+                above.abs_diff(below) <= 1,
+                "at {scale}x, {above} rows above the text and {below} below"
+            );
+        }
     }
 
     #[test]
