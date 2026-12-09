@@ -33,6 +33,8 @@ const LABEL: Rgb = Rgb(0xcd, 0xd6, 0xf4);
 const SUBMAP: Rgb = Rgb(0xcb, 0xa6, 0xf7);
 /// The colour of labels that leave the Submap: Catppuccin Mocha red.
 const EXIT: Rgb = Rgb(0xf3, 0x8b, 0xa8);
+/// The colour of the `… N more` row: Catppuccin Mocha overlay 1.
+const MORE: Rgb = Rgb(0x7f, 0x84, 0x9c);
 /// The Breadcrumb chips' font.
 const CHIP_FONT: &str = "Sans 9";
 /// The space between a chip's text and its left and right edges.
@@ -91,6 +93,13 @@ pub struct Frame {
     pub width: u32,
     /// The height in pixels.
     pub height: u32,
+    /// How many Hints were cut to fit the available height, counted in
+    /// the `… N more` row.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the row shows the count; only tests read it back")
+    )]
+    pub hidden: usize,
     /// Rows of `width` pixels with no padding between them, each pixel
     /// premultiplied ARGB in native byte order: `wl_shm`'s `Argb8888` on
     /// a little-endian machine.
@@ -103,7 +112,10 @@ pub struct Frame {
 /// hold them, between `MIN_WIDTH` and `MAX_WIDTH` wide. Labels too long
 /// for the maximum are ellipsised, and so is the Breadcrumb from the left;
 /// keycaps are never cut, so the widest ones may push past it.
-pub fn render(model: &Model) -> Frame {
+///
+/// Given an `available_height`, the rows that would make the frame taller
+/// collapse into a dim `… N more` row below the last that fits.
+pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
     // Layouts only need a context for its font options; a 1x1 image is
     // enough to measure on, and they draw on any other context later.
     let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
@@ -111,6 +123,20 @@ pub fn render(model: &Model) -> Frame {
     let scratch = cairo::Context::new(&scratch).expect("cairo draws on its own image");
     let mut header = Header::new(&scratch, &model.breadcrumb);
     let mut lines = lay_out(&scratch, &model.groups);
+    // The header, then a section's gap before the first group, if any.
+    let header_height = match &header {
+        Some(header) if !lines.is_empty() => header.height + SECTION_GAP,
+        Some(header) => header.height,
+        None => 0,
+    };
+    let hidden = available_height.map_or(0, |available| {
+        let available = i32::try_from(available).unwrap_or(i32::MAX);
+        cut(
+            &scratch,
+            &mut lines,
+            available - 2 * PADDING - header_height,
+        )
+    });
     let rows = lines.iter().filter_map(|line| line.keys.as_ref());
     let label_width = lines
         .iter()
@@ -139,13 +165,7 @@ pub fn render(model: &Model) -> Frame {
     if let Some(header) = &mut header {
         header.fit(&scratch, content_width);
     }
-    let lines_height: i32 = lines.iter().map(|line| line.gap_above + line.height).sum();
-    // The header, then a section's gap before the first group, if any.
-    let header_height = match &header {
-        Some(header) if !lines.is_empty() => header.height + SECTION_GAP,
-        Some(header) => header.height,
-        None => 0,
-    };
+    let lines_height = height_of(&lines);
     let content_height = header_height + lines_height;
     let width = content_width + 2 * PADDING;
     let height = content_height + 2 * PADDING;
@@ -179,6 +199,7 @@ pub fn render(model: &Model) -> Frame {
     Frame {
         width: width as u32,
         height: height as u32,
+        hidden,
         pixels: packed_pixels(&surface),
     }
 }
@@ -276,6 +297,52 @@ fn lay_out(cr: &cairo::Context, groups: &[Group]) -> Vec<Line> {
         }
     }
     lines
+}
+
+/// The height of `lines` stacked with their gaps, in pixels.
+fn height_of(lines: &[Line]) -> i32 {
+    lines.iter().map(|line| line.gap_above + line.height).sum()
+}
+
+/// Cuts the lines that make `lines` taller than `room` pixels, replacing
+/// them with a dim `… N more` row laid out on `cr`, and returns N, the
+/// number of Hints cut. A heading left with no row under it is cut too.
+fn cut(cr: &cairo::Context, lines: &mut Vec<Line>, room: i32) -> usize {
+    if height_of(lines) <= room {
+        return 0;
+    }
+    let font = pango::FontDescription::from_string(FONT);
+    // The count's digits don't change the row's height.
+    let more_height = ROW_GAP + layout(cr, "… 0 more", &font).pixel_size().1;
+    let mut kept = 0;
+    let mut used = 0;
+    for line in lines.iter() {
+        used += line.gap_above + line.height;
+        if used + more_height > room {
+            break;
+        }
+        kept += 1;
+    }
+    while kept > 0 && lines[kept - 1].keys.is_none() {
+        kept -= 1;
+    }
+    let hidden = lines[kept..]
+        .iter()
+        .filter(|line| line.keys.is_some())
+        .count();
+    lines.truncate(kept);
+    let label = layout(cr, &format!("… {hidden} more"), &font);
+    let (label_width, label_height) = label.pixel_size();
+    lines.push(Line {
+        label,
+        colour: MORE,
+        keys: None,
+        label_width,
+        label_height,
+        height: label_height,
+        gap_above: if kept == 0 { 0 } else { ROW_GAP },
+    });
+    hidden
 }
 
 /// `text` laid out in `font`, measured on `cr`.
@@ -537,6 +604,11 @@ mod tests {
     use super::*;
     use crate::hint::{Chip, Hint};
 
+    /// `model` rendered with no height cap.
+    fn uncapped(model: &Model) -> Frame {
+        render(model, None)
+    }
+
     fn hints(n: usize) -> Vec<Hint> {
         (0..n)
             .map(|i| Hint {
@@ -572,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_hint_renders_to_a_visible_frame() {
-        let frame = render(&actions(1));
+        let frame = uncapped(&actions(1));
 
         assert!(
             frame.width > 0 && frame.height > 0,
@@ -588,7 +660,7 @@ mod tests {
 
     #[test]
     fn the_frame_grows_with_the_rows() {
-        let heights: Vec<u32> = [1, 2, 5].map(|n| render(&actions(n)).height).into();
+        let heights: Vec<u32> = [1, 2, 5].map(|n| uncapped(&actions(n)).height).into();
 
         assert!(
             heights[0] < heights[1] && heights[1] < heights[2],
@@ -599,11 +671,11 @@ mod tests {
     #[test]
     fn the_header_sits_above_the_groups() {
         let groups = vec![group(Heading::Actions, hints(3))];
-        let bare = render(&Model {
+        let bare = uncapped(&Model {
             breadcrumb: Vec::new(),
             groups: groups.clone(),
         });
-        let headed = render(&Model {
+        let headed = uncapped(&Model {
             breadcrumb: vec![chip("a", false), chip("b", true)],
             groups,
         });
@@ -648,15 +720,15 @@ mod tests {
     fn a_very_long_label_clamps_the_frame_to_the_max_width() {
         let label = "Open the terminal ".repeat(20);
 
-        let frame = render(&one_action(&label, &["◆", "T"]));
+        let frame = uncapped(&one_action(&label, &["◆", "T"]));
 
         assert_eq!(frame.width, MAX_WIDTH as u32);
     }
 
     #[test]
     fn a_short_submap_is_narrower_than_a_long_one() {
-        let short = render(&actions_labelled(&["Copy", "Paste"], &["C"])).width;
-        let long = render(&actions_labelled(
+        let short = uncapped(&actions_labelled(&["Copy", "Paste"], &["C"])).width;
+        let long = uncapped(&actions_labelled(
             &["Copy", "Move the focused window to the next monitor"],
             &["C"],
         ))
@@ -678,8 +750,8 @@ mod tests {
     #[test]
     fn an_ellipsised_label_leaves_the_keycaps_whole() {
         let keys = ["◆", "⇧", "Return"];
-        let short = render(&one_action("Terminal", &keys));
-        let long = render(&one_action(&"Open the terminal ".repeat(20), &keys));
+        let short = uncapped(&one_action("Terminal", &keys));
+        let long = uncapped(&one_action(&"Open the terminal ".repeat(20), &keys));
 
         // The keycaps, their gap to the label and the padding, which hold
         // nothing of the label even in the short row.
@@ -698,8 +770,8 @@ mod tests {
     #[test]
     fn keycaps_wider_than_the_max_width_are_not_cut() {
         let keys = ["Print"; 40];
-        let labelled = render(&one_action("Shot", &keys));
-        let unlabelled = render(&one_action("", &keys));
+        let labelled = uncapped(&one_action("Shot", &keys));
+        let unlabelled = uncapped(&one_action("", &keys));
 
         assert!(labelled.width > MAX_WIDTH as u32, "{}", labelled.width);
         assert!(
@@ -721,7 +793,7 @@ mod tests {
             )]
         };
         let long_name = "a deeply nested Submap ".repeat(3);
-        let nested = render(&Model {
+        let nested = uncapped(&Model {
             breadcrumb: vec![
                 chip(&long_name, false),
                 chip(&long_name, false),
@@ -729,7 +801,7 @@ mod tests {
             ],
             groups: groups(),
         });
-        let shortened = render(&Model {
+        let shortened = uncapped(&Model {
             breadcrumb: vec![chip(CHIP_ELLIPSIS, false), chip("resize", true)],
             groups: groups(),
         });
@@ -741,10 +813,74 @@ mod tests {
         );
     }
 
+    /// A Popup with no Breadcrumb listing one group of `n` Actions that
+    /// all look alike, so that any `n` of them make the same rows.
+    fn alike_actions(n: usize) -> Model {
+        actions_labelled(&vec!["Action"; n], &["◆", "A"])
+    }
+
+    #[test]
+    fn hints_beyond_the_available_height_collapse_into_a_more_row() {
+        let available = 300;
+
+        let frame = render(&alike_actions(40), Some(available));
+
+        assert!(frame.height <= available, "{}", frame.height);
+        assert!(frame.hidden > 0, "40 rows do not fit in {available} pixels");
+        // The rows shown are the first ones, uncut: the Popup of just
+        // those rows draws the same pixels above its bottom padding.
+        let shown = uncapped(&alike_actions(40 - frame.hidden));
+        assert_eq!(shown.width, frame.width);
+        let above_padding = (shown.height as usize - PADDING as usize) * shown.width as usize * 4;
+        assert!(
+            frame.pixels[..above_padding] == shown.pixels[..above_padding],
+            "the first {} rows are drawn as without a cap",
+            40 - frame.hidden
+        );
+        // One more row would not have fitted above the `… N more` row.
+        let more_row = frame.height - shown.height;
+        let one_more = uncapped(&alike_actions(41 - frame.hidden));
+        assert!(
+            one_more.height + more_row > available,
+            "{} + {more_row}",
+            one_more.height
+        );
+    }
+
+    #[test]
+    fn a_headed_popup_never_overflows_the_available_height() {
+        let model = Model {
+            breadcrumb: vec![chip("apps", false), chip("launch", true)],
+            groups: vec![
+                group(Heading::Submaps, hints(10)),
+                group(Heading::Actions, hints(10)),
+                group(Heading::Exit, hints(10)),
+            ],
+        };
+        let uncapped = uncapped(&model);
+
+        for available in (120..uncapped.height).step_by(7) {
+            let frame = render(&model, Some(available));
+
+            assert!(frame.height <= available, "{} > {available}", frame.height);
+            assert!(
+                (1..=30).contains(&frame.hidden),
+                "{} of 30 Hints hidden in {available} pixels",
+                frame.hidden
+            );
+        }
+        let roomy = render(&model, Some(uncapped.height));
+        assert_eq!(roomy.hidden, 0);
+        assert!(
+            roomy.pixels == uncapped.pixels,
+            "a Popup that fits is uncut"
+        );
+    }
+
     #[test]
     fn each_group_adds_a_heading() {
-        let one_group = render(&actions(2)).height;
-        let two_groups = render(&model(vec![
+        let one_group = uncapped(&actions(2)).height;
+        let two_groups = uncapped(&model(vec![
             group(Heading::Actions, hints(1)),
             group(Heading::Exit, hints(1)),
         ]))

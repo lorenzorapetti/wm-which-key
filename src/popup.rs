@@ -71,6 +71,8 @@ impl WaylandPopup {
             qh,
             layer: None,
             configured: false,
+            output: None,
+            model: None,
             frame: None,
         };
         Ok(Self {
@@ -118,25 +120,61 @@ struct WaylandState {
     /// Whether the compositor has configured the layer surface, so that a
     /// buffer may be attached to it.
     configured: bool,
+    /// The output the layer surface is on, once the compositor says.
+    output: Option<wl_output::WlOutput>,
+    /// What the Popup shows, rendered again when the room for it changes.
+    model: Option<Model>,
     /// The latest content, drawn on every configure.
     frame: Option<Frame>,
 }
 
 impl WaylandState {
-    /// Renders `model` and puts it on screen. A new layer surface is drawn
-    /// once the compositor configures it; one already configured is redrawn
-    /// at once.
+    /// Puts `model` on screen, creating the layer surface if there is
+    /// none.
     fn show(&mut self, model: &Model) {
-        let frame = render::render(model);
-        let size = (frame.width, frame.height);
-        self.frame = Some(frame);
-        if let Some(layer) = &self.layer {
-            layer.set_size(size.0, size.1);
-            if self.configured {
-                self.draw();
-            }
-            return;
+        self.model = Some(model.clone());
+        if self.layer.is_none() {
+            self.create_layer();
         }
+        self.rerender();
+    }
+
+    /// Renders the model to fit the available height and sizes the layer
+    /// surface to it. A configured surface is redrawn at once; a new one is
+    /// drawn once the compositor configures it.
+    fn rerender(&mut self) {
+        let (Some(layer), Some(model)) = (&self.layer, &self.model) else {
+            return;
+        };
+        let frame = render::render(model, self.available_height());
+        layer.set_size(frame.width, frame.height);
+        self.frame = Some(frame);
+        if self.configured {
+            self.draw();
+        } else {
+            layer.commit();
+        }
+    }
+
+    /// The height the Popup may take: the logical height of the output the
+    /// surface is on, less a margin at the top and the bottom, so that it
+    /// keeps clear of both edges whichever corner it is anchored to. Until the compositor says which
+    /// output that is, the smallest output's, so the Popup fits on any.
+    /// None while no output's size is known.
+    fn available_height(&self) -> Option<u32> {
+        let height = |output: &wl_output::WlOutput| {
+            let (_, height) = self.outputs.info(output)?.logical_size?;
+            Some(height)
+        };
+        let height = match &self.output {
+            Some(output) => height(output),
+            None => self.outputs.outputs().filter_map(|o| height(&o)).min(),
+        }?;
+        u32::try_from(height - 2 * MARGIN).ok()
+    }
+
+    /// Creates the layer surface, unconfigured and not yet committed.
+    fn create_layer(&mut self) {
         let surface = self.compositor.create_surface(&self.qh);
         // No output: the compositor chooses one.
         let layer = self.layer_shell.create_layer_surface(
@@ -150,16 +188,17 @@ impl WaylandState {
         layer.set_anchor(ANCHOR);
         // Margins on edges that are not anchored are ignored.
         layer.set_margin(MARGIN, MARGIN, MARGIN, MARGIN);
-        layer.set_size(size.0, size.1);
-        layer.commit();
         self.layer = Some(layer);
         self.configured = false;
+        self.output = None;
     }
 
     /// Destroys the layer surface, which unmaps it.
     fn hide(&mut self) {
         self.layer = None;
         self.configured = false;
+        self.output = None;
+        self.model = None;
     }
 
     /// Copies the frame into a new shm buffer and commits it to the layer
@@ -242,9 +281,18 @@ impl CompositorHandler for WaylandState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: &wl_output::WlOutput,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        let ours = self
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.wl_surface() == surface);
+        if ours && self.output.as_ref() != Some(output) {
+            // The output may be shorter than the one the Popup was cut for.
+            self.output = Some(output.clone());
+            self.rerender();
+        }
     }
 
     fn surface_leave(
@@ -264,7 +312,10 @@ impl OutputHandler for WaylandState {
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        // A new mode or scale changes the room for the Popup.
+        self.rerender();
+    }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
