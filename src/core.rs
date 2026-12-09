@@ -2,14 +2,14 @@
 //! what the Popup should do.
 
 use crate::backend::{BackendEvent, Bind};
-use crate::hint::{self, Hint};
+use crate::hint::{self, Group};
 
 /// What the Popup should do in answer to an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Put the Popup on screen listing these Hints, or redraw it with them
-    /// if it is already there.
-    Show(Vec<Hint>),
+    /// Put the Popup on screen listing these groups of Hints, or redraw it
+    /// with them if it is already there.
+    Show(Vec<Group>),
     /// Take the Popup off screen.
     Hide,
 }
@@ -47,9 +47,9 @@ impl Core {
         }
     }
 
-    /// The Hints of the active Submap.
-    pub fn hints(&self) -> Vec<Hint> {
-        hint::hints(&self.stack, &self.binds)
+    /// The grouped Hints of the active Submap.
+    pub fn groups(&self) -> Vec<Group> {
+        hint::groups(&self.stack, &self.binds)
     }
 
     /// An empty stack is the default layer, which has no Popup.
@@ -59,14 +59,15 @@ impl Core {
 
     /// Shows the active Submap's Hints.
     fn show(&self) -> Effect {
-        Effect::Show(self.hints())
+        Effect::Show(self.groups())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Bind, Modifier};
+    use crate::backend::{Bind, Kind, Modifier};
+    use crate::hint::{Heading, Hint};
 
     fn stack(names: &[&str]) -> BackendEvent {
         BackendEvent::SubmapStackChanged(names.iter().map(|name| name.to_string()).collect())
@@ -132,6 +133,7 @@ mod tests {
             key: key.into(),
             description: description.map(Into::into),
             action: "HL.Dispatcher(exec_cmd)".into(),
+            kind: Kind::Action,
         }
     }
 
@@ -140,6 +142,14 @@ mod tests {
             label: label.into(),
             keys: keys.into(),
         }
+    }
+
+    /// The Popup shown with `hints` as its only group, under Actions.
+    fn actions(hints: &[Hint]) -> Effect {
+        Effect::Show(vec![Group {
+            heading: Heading::Actions,
+            hints: hints.to_vec(),
+        }])
     }
 
     #[test]
@@ -153,9 +163,9 @@ mod tests {
 
         assert_eq!(
             effects(&[binds, stack(&["resize"])]),
-            [Effect::Show(vec![
+            [actions(&[
+                hint("exec_cmd", "SUPER+X"),
                 hint("Resize Left", "SUPER+LEFT"),
-                hint("HL.Dispatcher(exec_cmd)", "SUPER+X"),
             ])]
         );
     }
@@ -166,7 +176,7 @@ mod tests {
 
         assert_eq!(
             effects(&[stack(&["resize"]), binds]),
-            [shown(), Effect::Show(vec![hint("Left", "SUPER+LEFT")])]
+            [shown(), actions(&[hint("Left", "SUPER+LEFT")])]
         );
     }
 

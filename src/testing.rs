@@ -86,12 +86,39 @@ pub fn hypr_bind(
     keycode: u32,
     description: &str,
 ) -> String {
+    hypr_entry(
+        submap,
+        universal,
+        modmask,
+        key,
+        keycode,
+        description,
+        "HL.Dispatcher(exec_cmd)",
+    )
+}
+
+/// One `j/binds` entry with no modifiers and no description that runs
+/// `dispatcher`, such as `HL.Dispatcher(submap)` or a Lua
+/// `function: 0x…`.
+pub fn hypr_dispatcher_bind(submap: &str, universal: bool, key: &str, dispatcher: &str) -> String {
+    hypr_entry(submap, universal, 0, key, 0, "", dispatcher)
+}
+
+fn hypr_entry(
+    submap: &str,
+    universal: bool,
+    modmask: u32,
+    key: &str,
+    keycode: u32,
+    description: &str,
+    dispatcher: &str,
+) -> String {
     format!(
         r#"{{"locked": false, "mouse": false, "release": false, "repeat": false, "longPress": false,
 "non_consuming": false, "auto_consuming": false, "has_description": {has_description},
 "modmask": {modmask}, "submap": "{submap}", "submap_universal": "{universal}",
 "key": "{key}", "keycode": {keycode}, "catch_all": false, "description": "{description}",
-"allow_input_capture": false, "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "7"}}"#,
+"allow_input_capture": false, "dispatcher": "{dispatcher}", "arg": "7"}}"#,
         has_description = !description.is_empty(),
     )
 }

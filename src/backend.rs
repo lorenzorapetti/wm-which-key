@@ -27,6 +27,23 @@ pub struct Bind {
     pub description: Option<String>,
     /// The compositor's own text for the action, unparsed.
     pub action: String,
+    /// What the Bind does to the Submap stack.
+    pub kind: Kind,
+}
+
+/// What a Bind does to the Submap stack, which decides its Hint's group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Enters another Submap.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Hyprland cannot tell; the Umbriel backend can")
+    )]
+    EntersSubmap,
+    /// Leaves the active Submap.
+    ExitsSubmap,
+    /// Anything else.
+    Action,
 }
 
 /// A modifier key. The order is the order keycaps are drawn in.

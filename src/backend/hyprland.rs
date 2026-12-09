@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use calloop::channel::Sender;
 use serde::Deserialize;
 
-use super::{BackendEvent, Bind, Modifier};
+use super::{BackendEvent, Bind, Kind, Modifier};
 
 /// The paths of one Hyprland instance's sockets.
 #[derive(Debug, Clone)]
@@ -107,9 +107,24 @@ const MODIFIER_BITS: [(u32, Modifier); 4] = [
     (8, Modifier::Alt),
 ];
 
+/// The dispatcher of a Bind that enters or leaves a Submap.
+const SUBMAP_DISPATCHER: &str = "HL.Dispatcher(submap)";
+
+/// What a Bind running `dispatcher` does while active in `submap`.
+/// Hyprland does not report where a submap Bind leads, so one inside a
+/// Submap is taken to leave it, and one in the default layer is an Action.
+fn kind(submap: &str, dispatcher: &str) -> Kind {
+    if !submap.is_empty() && dispatcher == SUBMAP_DISPATCHER {
+        Kind::ExitsSubmap
+    } else {
+        Kind::Action
+    }
+}
+
 impl From<HyprBind> for Bind {
     fn from(bind: HyprBind) -> Self {
         Bind {
+            kind: kind(&bind.submap, &bind.dispatcher),
             submap: bind.submap,
             modifiers: MODIFIER_BITS
                 .iter()
@@ -148,6 +163,7 @@ fn effective_binds(binds: Vec<HyprBind>) -> Vec<Bind> {
                     .iter()
                     .map(|submap| Bind {
                         submap: submap.clone(),
+                        kind: kind(submap, &bind.action),
                         ..bind.clone()
                     })
                     .collect()
@@ -246,8 +262,8 @@ mod tests {
     use calloop::channel::{self, Event};
 
     use super::*;
-    use crate::backend::{Bind, Modifier};
-    use crate::testing::{FakeHyprland, binds_json, hypr_bind};
+    use crate::backend::{Bind, Kind, Modifier};
+    use crate::testing::{FakeHyprland, binds_json, hypr_bind, hypr_dispatcher_bind};
 
     /// What the main loop has received from the backend so far.
     #[derive(Default)]
@@ -308,7 +324,71 @@ mod tests {
             key: key.into(),
             description: description.map(Into::into),
             action: action.into(),
+            kind: Kind::Action,
         }
+    }
+
+    /// `bind` as a Bind that leaves its Submap.
+    fn exiting(bind: Bind) -> Bind {
+        Bind {
+            kind: Kind::ExitsSubmap,
+            ..bind
+        }
+    }
+
+    /// The Submap, key and kind of every Bind the backend first sends.
+    fn kinds_from(hyprland: &FakeHyprland) -> Vec<(String, String, Kind)> {
+        let BackendEvent::BindsChanged(binds) = &events_from(hyprland)[0] else {
+            panic!("the Binds come first");
+        };
+        binds
+            .iter()
+            .map(|bind| (bind.submap.clone(), bind.key.clone(), bind.kind.clone()))
+            .collect()
+    }
+
+    fn expected(submap: &str, key: &str, kind: Kind) -> (String, String, Kind) {
+        (submap.into(), key.into(), kind)
+    }
+
+    #[test]
+    fn a_submap_bind_inside_a_submap_exits_and_everything_else_is_an_action() {
+        let submap = "HL.Dispatcher(submap)";
+        let json = binds_json(&[
+            hypr_dispatcher_bind("", false, "R", submap),
+            hypr_dispatcher_bind("resize", false, "ESCAPE", submap),
+            hypr_dispatcher_bind("resize", false, "M", "function: 0x575e3e829010"),
+            hypr_dispatcher_bind("resize", false, "LEFT", "HL.Dispatcher(resize)"),
+        ]);
+        let hyprland = FakeHyprland::start_with_binds(&json, "default", &[] as &[&str]);
+
+        assert_eq!(
+            kinds_from(&hyprland),
+            [
+                expected("", "R", Kind::Action),
+                expected("resize", "ESCAPE", Kind::ExitsSubmap),
+                expected("resize", "M", Kind::Action),
+                expected("resize", "LEFT", Kind::Action),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_universal_submap_bind_exits_every_submap_but_not_the_default_layer() {
+        let json = binds_json(&[
+            hypr_dispatcher_bind("resize", false, "LEFT", "HL.Dispatcher(resize)"),
+            hypr_dispatcher_bind("", true, "ESCAPE", "HL.Dispatcher(submap)"),
+        ]);
+        let hyprland = FakeHyprland::start_with_binds(&json, "default", &[] as &[&str]);
+
+        assert_eq!(
+            kinds_from(&hyprland),
+            [
+                expected("resize", "LEFT", Kind::Action),
+                expected("", "ESCAPE", Kind::Action),
+                expected("resize", "ESCAPE", Kind::ExitsSubmap),
+            ]
+        );
     }
 
     const RECORDED_BINDS: &str = include_str!("hyprland/testdata/binds.json");
@@ -371,13 +451,13 @@ mod tests {
                         Some("Maximize Column"),
                         "function: 0x575e3e829010"
                     ),
-                    bind(
+                    exiting(bind(
                         "resize",
                         &[],
                         "ESCAPE",
                         Some("Exit Submap"),
                         "HL.Dispatcher(submap)"
-                    ),
+                    )),
                     bind("", &[Super], "mouse:272", None, "HL.Dispatcher(drag)"),
                     bind("", &[Super], "X", None, "function: 0x575e3dd48f10"),
                 ]),

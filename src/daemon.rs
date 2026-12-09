@@ -80,8 +80,11 @@ impl<W: Write, S: Surface> State<'_, W, S> {
             return writeln!(self.log, "submap: (default)");
         };
         writeln!(self.log, "submap: {active}")?;
-        for hint in self.core.hints() {
-            writeln!(self.log, "  {}  {}", hint.keys, hint.label)?;
+        for group in self.core.groups() {
+            writeln!(self.log, "  {}", group.heading.text())?;
+            for hint in &group.hints {
+                writeln!(self.log, "    {}  {}", hint.keys, hint.label)?;
+            }
         }
         Ok(())
     }
@@ -135,9 +138,10 @@ mod tests {
             String::from_utf8(log).unwrap(),
             "submap: (default)\n\
              submap: resize\n\
-             \x20 LEFT  Resize Left\n\
-             \x20 CTRL+code:36  HL.Dispatcher(exec_cmd)\n\
-             \x20 SUPER+SHIFT+Q  Kill\n\
+             \x20 Actions\n\
+             \x20   SUPER+SHIFT+Q  Kill\n\
+             \x20   LEFT  Resize Left\n\
+             \x20   CTRL+code:36  exec_cmd\n\
              submap: (default)\n"
         );
     }
