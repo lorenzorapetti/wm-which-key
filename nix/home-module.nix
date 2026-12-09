@@ -8,6 +8,8 @@ self: {
   ...
 }: let
   cfg = config.programs.wm-which-key;
+  # No settings, no config.toml: the daemon keeps its defaults.
+  hasSettings = cfg.settings != {};
   toml = pkgs.formats.toml {};
   configFile = toml.generate "wm-which-key-config.toml" cfg.settings;
   # Where the daemon reads it: passed with --config, since the service may
@@ -21,7 +23,7 @@ in {
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "wm-which-key.packages.${pkgs.stdenv.hostPlatform.system}.default";
+      defaultText = lib.literalExpression "wm-which-key.packages.\${pkgs.stdenv.hostPlatform.system}.default";
       description = "The wm-which-key package to use.";
     };
 
@@ -50,7 +52,7 @@ in {
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
       home.packages = [cfg.package];
-      xdg.configFile."wm-which-key/config.toml" = lib.mkIf (cfg.settings != {}) {
+      xdg.configFile."wm-which-key/config.toml" = lib.mkIf hasSettings {
         source = configFile;
       };
     }
@@ -62,7 +64,7 @@ in {
           PartOf = [target];
           After = [target];
           # Restart on `home-manager switch` when the settings change.
-          X-Restart-Triggers = lib.optional (cfg.settings != {}) configFile;
+          X-Restart-Triggers = lib.optional hasSettings configFile;
         };
         Service = {
           ExecStart = "${lib.getExe cfg.package} --config ${configPath}";
