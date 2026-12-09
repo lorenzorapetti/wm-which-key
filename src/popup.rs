@@ -16,13 +16,14 @@ use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::shell::WaylandSurface as _;
 use smithay_client_toolkit::shell::wlr_layer::{
-    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    Anchor as Edges, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 
+use crate::config::{Anchor, Margin};
 use crate::core::Effect;
 use crate::daemon::Surface;
 use crate::hint::Model;
@@ -31,10 +32,6 @@ use crate::render::{self, Frame};
 /// The shm pool's first size in bytes, room for a 320x200 frame. It grows
 /// to fit larger frames.
 const POOL_SIZE: usize = 320 * 200 * 4;
-/// The output's corner the Popup sits in.
-const ANCHOR: Anchor = Anchor::BOTTOM.union(Anchor::RIGHT);
-/// The gap between the Popup and the anchored edges of the output.
-const MARGIN: i32 = 12;
 /// The layer surface's namespace, for compositor rules.
 const NAMESPACE: &str = "wm-which-key";
 
@@ -47,8 +44,9 @@ pub struct WaylandPopup {
 
 impl WaylandPopup {
     /// Connects to the compositor named by the environment and binds the
-    /// globals the Popup needs.
-    pub fn connect() -> io::Result<Self> {
+    /// globals the Popup needs. The Popup will sit at `anchor`, `margin`
+    /// away from the anchored edges.
+    pub fn connect(anchor: Anchor, margin: Margin) -> io::Result<Self> {
         let conn = Connection::connect_to_env().map_err(io::Error::other)?;
         let (globals, queue) = registry_queue_init(&conn).map_err(io::Error::other)?;
         let qh = queue.handle();
@@ -69,6 +67,7 @@ impl WaylandPopup {
             shm,
             pool,
             qh,
+            placement: Placement::new(anchor, margin),
             layer: None,
             configured: false,
             output: None,
@@ -118,6 +117,8 @@ struct WaylandState {
     shm: Shm,
     pool: SlotPool,
     qh: QueueHandle<WaylandState>,
+    /// Where the layer surface sits on its output.
+    placement: Placement,
     /// The layer surface, while the Popup is shown.
     layer: Option<LayerSurface>,
     /// Whether the compositor has configured the layer surface, so that a
@@ -159,11 +160,10 @@ impl WaylandState {
         }
     }
 
-    /// The height the Popup may take: the logical height of the output the
-    /// surface is on, less a margin at the top and the bottom, so that it
-    /// keeps clear of both edges whichever corner it is anchored to. Until the compositor says which
-    /// output that is, the smallest output's, so the Popup fits on any.
-    /// None while no output's size is known.
+    /// The height the Popup may take on the output the surface is on, less
+    /// the top and bottom margins. Until the compositor says which output that
+    /// is, on the smallest output, so the Popup fits on any. None while no
+    /// output's size is known.
     fn available_height(&self) -> Option<u32> {
         let height = |output: &wl_output::WlOutput| {
             let (_, height) = self.outputs.info(output)?.logical_size?;
@@ -173,7 +173,7 @@ impl WaylandState {
             Some(output) => height(output),
             None => self.outputs.outputs().filter_map(|o| height(&o)).min(),
         }?;
-        u32::try_from(height - 2 * MARGIN).ok()
+        self.placement.available_height(height)
     }
 
     /// Creates the layer surface, unconfigured and not yet committed.
@@ -188,9 +188,9 @@ impl WaylandState {
             None,
         );
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_anchor(ANCHOR);
-        // Margins on edges that are not anchored are ignored.
-        layer.set_margin(MARGIN, MARGIN, MARGIN, MARGIN);
+        layer.set_anchor(self.placement.edges());
+        let [top, right, bottom, left] = self.placement.margins();
+        layer.set_margin(top, right, bottom, left);
         self.layer = Some(layer);
         self.configured = false;
         self.output = None;
@@ -252,8 +252,8 @@ impl LayerShellHandler for WaylandState {
         if self.layer.as_ref() != Some(layer) {
             return;
         }
-        // The Popup is anchored to one corner only, so the compositor
-        // leaves its size to the content.
+        // The Popup is never anchored to two opposite edges, so the
+        // compositor leaves its size to the content.
         self.configured = true;
         self.draw();
     }
@@ -338,3 +338,126 @@ impl ProvidesRegistryState for WaylandState {
 
 delegate_registry!(WaylandState);
 delegate_dispatch2!(WaylandState);
+
+/// Where the Popup sits on its output, as `[general] anchor` and
+/// `margin` ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    /// The place on the output the Popup sits.
+    anchor: Anchor,
+    /// The configured gaps, before the edges the Popup is not anchored to
+    /// drop theirs.
+    margin: Margin,
+}
+
+impl Placement {
+    fn new(anchor: Anchor, margin: Margin) -> Self {
+        Self { anchor, margin }
+    }
+
+    /// The output's edges the layer surface is anchored to.
+    fn edges(&self) -> Edges {
+        match self.anchor {
+            Anchor::TopLeft => Edges::TOP | Edges::LEFT,
+            Anchor::Top => Edges::TOP,
+            Anchor::TopRight => Edges::TOP | Edges::RIGHT,
+            Anchor::Left => Edges::LEFT,
+            Anchor::Center => Edges::empty(),
+            Anchor::Right => Edges::RIGHT,
+            Anchor::BottomLeft => Edges::BOTTOM | Edges::LEFT,
+            Anchor::Bottom => Edges::BOTTOM,
+            Anchor::BottomRight => Edges::BOTTOM | Edges::RIGHT,
+        }
+    }
+
+    /// The layer surface's margins, top, right, bottom and left: the
+    /// configured gap on each anchored edge and 0 on the others. A gap too
+    /// large for the protocol is clamped to its largest.
+    fn margins(&self) -> [i32; 4] {
+        let edges = self.edges();
+        let gap = |edge: Edges, pixels: u32| {
+            if edges.contains(edge) {
+                i32::try_from(pixels).unwrap_or(i32::MAX)
+            } else {
+                0
+            }
+        };
+        let Margin {
+            top,
+            right,
+            bottom,
+            left,
+        } = self.margin;
+        [
+            gap(Edges::TOP, top),
+            gap(Edges::RIGHT, right),
+            gap(Edges::BOTTOM, bottom),
+            gap(Edges::LEFT, left),
+        ]
+    }
+
+    /// The height the Popup may take on an output `output_height` logical
+    /// pixels tall: all of it less the configured top and bottom gaps,
+    /// whichever edges are anchored, so that a Popup at its tallest keeps
+    /// clear of both. None when the gaps leave no room.
+    fn available_height(&self, output_height: i32) -> Option<u32> {
+        let room =
+            i64::from(output_height) - i64::from(self.margin.top) - i64::from(self.margin.bottom);
+        u32::try_from(room).ok().filter(|&room| room > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A distinct gap on each edge, so a misplaced one shows.
+    const MARGIN: Margin = Margin {
+        top: 1,
+        right: 2,
+        bottom: 3,
+        left: 4,
+    };
+
+    #[test]
+    fn each_anchor_sits_on_its_edges_with_only_their_margins() {
+        let cases = [
+            (Anchor::TopLeft, Edges::TOP | Edges::LEFT, [1, 0, 0, 4]),
+            (Anchor::Top, Edges::TOP, [1, 0, 0, 0]),
+            (Anchor::TopRight, Edges::TOP | Edges::RIGHT, [1, 2, 0, 0]),
+            (Anchor::Left, Edges::LEFT, [0, 0, 0, 4]),
+            (Anchor::Center, Edges::empty(), [0, 0, 0, 0]),
+            (Anchor::Right, Edges::RIGHT, [0, 2, 0, 0]),
+            (
+                Anchor::BottomLeft,
+                Edges::BOTTOM | Edges::LEFT,
+                [0, 0, 3, 4],
+            ),
+            (Anchor::Bottom, Edges::BOTTOM, [0, 0, 3, 0]),
+            (
+                Anchor::BottomRight,
+                Edges::BOTTOM | Edges::RIGHT,
+                [0, 2, 3, 0],
+            ),
+        ];
+        for (anchor, edges, margins) in cases {
+            let placement = Placement::new(anchor, MARGIN);
+
+            assert_eq!(
+                (placement.edges(), placement.margins()),
+                (edges, margins),
+                "{anchor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_popup_keeps_clear_of_the_top_and_bottom_edges_wherever_it_is_anchored() {
+        for anchor in [Anchor::BottomRight, Anchor::Top, Anchor::Center] {
+            let placement = Placement::new(anchor, MARGIN);
+
+            assert_eq!(placement.available_height(1080), Some(1076), "{anchor:?}");
+            assert_eq!(placement.available_height(4), None, "{anchor:?}");
+        }
+    }
+}

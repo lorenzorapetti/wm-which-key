@@ -42,7 +42,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut popup = match WaylandPopup::connect() {
+    let mut popup = match WaylandPopup::connect(config.general.anchor, config.general.margin) {
         Ok(popup) => popup,
         Err(e) => {
             eprintln!("wm-which-key: could not set up the Popup on Wayland: {e}");
