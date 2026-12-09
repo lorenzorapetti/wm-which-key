@@ -1,6 +1,8 @@
 //! The daemon core: a pure state machine that turns backend events into
 //! what the Popup should do.
 
+use std::time::Duration;
+
 use crate::backend::{BackendEvent, Bind};
 use crate::config::General;
 use crate::hint::{self, Group, Model};
@@ -13,6 +15,26 @@ pub enum Effect {
     Show(Model),
     /// Take the Popup off screen.
     Hide,
+    /// Hand `tick` back to [`Core::tick`] once `after` has passed, to
+    /// show the Popup then.
+    ScheduleShow { after: Duration, tick: Tick },
+}
+
+/// Names one scheduled show, so that a tick for a show that was since
+/// cancelled does nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tick(u64);
+
+/// Whether the Popup is on screen, or waiting to be.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    /// Off screen, with no show scheduled.
+    #[default]
+    Hidden,
+    /// Shows when this tick arrives.
+    Scheduled(Tick),
+    /// On screen.
+    Shown,
 }
 
 /// Tracks the Submap stack and the Binds, and whether the Popup is shown.
@@ -24,6 +46,10 @@ pub struct Core {
     binds: Vec<Bind>,
     /// The `[general]` settings the Popup model follows.
     general: General,
+    /// Whether the Popup is shown, or scheduled to be.
+    visibility: Visibility,
+    /// The last tick handed out.
+    ticks: u64,
 }
 
 impl Core {
@@ -43,19 +69,28 @@ impl Core {
                 if *stack == self.stack {
                     return None;
                 }
-                let was_shown = self.shown();
                 self.stack = stack.clone();
-                if self.shown() {
-                    Some(self.show())
-                } else {
-                    was_shown.then_some(Effect::Hide)
+                if self.stack.is_empty() {
+                    let was = std::mem::take(&mut self.visibility);
+                    return (was == Visibility::Shown).then_some(Effect::Hide);
+                }
+                match self.visibility {
+                    Visibility::Hidden => Some(self.show_after_delay()),
+                    Visibility::Scheduled(_) => None,
+                    Visibility::Shown => Some(self.show()),
                 }
             }
             BackendEvent::BindsChanged(binds) => {
                 self.binds = binds.clone();
-                self.shown().then(|| self.show())
+                (self.visibility == Visibility::Shown).then(|| self.show())
             }
         }
+    }
+
+    /// Takes back a tick from [`Effect::ScheduleShow`] once its time has
+    /// passed, and shows the Popup if that show still stands.
+    pub fn tick(&mut self, tick: Tick) -> Option<Effect> {
+        (self.visibility == Visibility::Scheduled(tick)).then(|| self.show())
     }
 
     /// The grouped Hints of the active Submap.
@@ -63,13 +98,23 @@ impl Core {
         hint::groups(&self.stack, &self.binds, &self.general)
     }
 
-    /// An empty stack is the default layer, which has no Popup.
-    fn shown(&self) -> bool {
-        !self.stack.is_empty()
+    /// Shows the Popup after the delay, or at once if there is none.
+    fn show_after_delay(&mut self) -> Effect {
+        if self.general.delay_ms == 0 {
+            return self.show();
+        }
+        self.ticks += 1;
+        let tick = Tick(self.ticks);
+        self.visibility = Visibility::Scheduled(tick);
+        Effect::ScheduleShow {
+            after: Duration::from_millis(self.general.delay_ms),
+            tick,
+        }
     }
 
     /// Shows the Breadcrumb and the active Submap's Hints.
-    fn show(&self) -> Effect {
+    fn show(&mut self) -> Effect {
+        self.visibility = Visibility::Shown;
         Effect::Show(hint::model(&self.stack, &self.binds, &self.general))
     }
 }
@@ -93,9 +138,18 @@ mod tests {
         })
     }
 
-    /// The effects of feeding `events` to a fresh core, in order.
+    /// A core that shows the Popup as soon as a Submap is entered.
+    fn immediate() -> Core {
+        Core::new(General {
+            delay_ms: 0,
+            ..General::default()
+        })
+    }
+
+    /// The effects of feeding `events` to a fresh core with no show
+    /// delay, in order.
     fn effects(events: &[BackendEvent]) -> Vec<Effect> {
-        let mut core = Core::default();
+        let mut core = immediate();
         events
             .iter()
             .filter_map(|event| core.handle(event))
@@ -244,6 +298,7 @@ mod tests {
     fn hiding_exits_leaves_out_the_exit_group() {
         let general = General {
             show_exits: false,
+            delay_ms: 0,
             ..General::default()
         };
         let mut core = Core::new(general);
@@ -277,6 +332,84 @@ mod tests {
             matches!(&shown[..], [Effect::Show(model)] if model.groups[0].heading == Heading::Exit),
             "{shown:?}"
         );
+    }
+
+    /// The tick of the show `effect` schedules, after checking it waits
+    /// `ms`.
+    fn scheduled(effect: Option<Effect>, ms: u64) -> Tick {
+        match effect {
+            Some(Effect::ScheduleShow { after, tick }) => {
+                assert_eq!(after, Duration::from_millis(ms));
+                tick
+            }
+            effect => panic!("expected a scheduled show, got {effect:?}"),
+        }
+    }
+
+    #[test]
+    fn entering_a_submap_shows_the_popup_once_the_delay_has_passed() {
+        let mut core = Core::new(General::default());
+
+        let tick = scheduled(core.handle(&stack(&["resize"])), 300);
+
+        assert_eq!(core.tick(tick), Some(shown("resize")));
+    }
+
+    #[test]
+    fn leaving_before_the_delay_cancels_the_show() {
+        let mut core = Core::new(General::default());
+        let tick = scheduled(core.handle(&stack(&["resize"])), 300);
+
+        assert_eq!(core.handle(&stack(&[])), None);
+        assert_eq!(core.tick(tick), None);
+    }
+
+    #[test]
+    fn entering_again_after_leaving_early_waits_the_whole_delay_again() {
+        let mut core = Core::new(General::default());
+        let abandoned = scheduled(core.handle(&stack(&["resize"])), 300);
+        core.handle(&stack(&[]));
+
+        let entered = scheduled(core.handle(&stack(&["layout"])), 300);
+
+        assert_eq!(core.tick(abandoned), None);
+        assert_eq!(core.tick(entered), Some(shown("layout")));
+    }
+
+    #[test]
+    fn a_delay_of_zero_shows_the_popup_at_once() {
+        let mut core = Core::new(General {
+            delay_ms: 0,
+            ..General::default()
+        });
+
+        assert_eq!(core.handle(&stack(&["resize"])), Some(shown("resize")));
+    }
+
+    #[test]
+    fn switching_submaps_while_shown_redraws_without_a_new_delay() {
+        let mut core = Core::new(General::default());
+        let tick = scheduled(core.handle(&stack(&["resize"])), 300);
+        core.tick(tick);
+
+        assert_eq!(core.handle(&stack(&["layout"])), Some(shown("layout")));
+    }
+
+    #[test]
+    fn switching_submaps_before_the_delay_keeps_the_first_deadline() {
+        let mut core = Core::new(General::default());
+        let tick = scheduled(core.handle(&stack(&["resize"])), 300);
+
+        assert_eq!(core.handle(&stack(&["layout"])), None);
+        assert_eq!(core.tick(tick), Some(shown("layout")));
+    }
+
+    #[test]
+    fn a_change_of_binds_before_the_delay_does_not_show_the_popup() {
+        let mut core = Core::new(General::default());
+        scheduled(core.handle(&stack(&["resize"])), 300);
+
+        assert_eq!(core.handle(&BackendEvent::BindsChanged(Vec::new())), None);
     }
 
     #[test]

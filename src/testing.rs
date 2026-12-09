@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Duration;
 
 use calloop::LoopHandle;
 use tempfile::TempDir;
@@ -35,10 +36,10 @@ impl Surface for RecordedSurface {
 }
 
 /// Listens on `path`, accepts one client, writes each line followed by
-/// `\n`, then closes the connection, as a compositor that quits would.
-/// Lines are bytes, so a test can play what a compositor really sends,
-/// valid UTF-8 or not.
-pub fn play_lines(path: &Path, lines: &[impl AsRef<[u8]>]) {
+/// `\n`, waits for `wait`, then closes the connection, as a compositor
+/// that quits would. Lines are bytes, so a test can play what a
+/// compositor really sends, valid UTF-8 or not.
+pub fn play_lines(path: &Path, lines: &[impl AsRef<[u8]>], wait: Duration) {
     let listener = bind(path);
     let payload: Vec<u8> = lines
         .iter()
@@ -48,6 +49,7 @@ pub fn play_lines(path: &Path, lines: &[impl AsRef<[u8]>]) {
         let (mut stream, _) = listener.accept().expect("accept event client");
         // The client may already be gone; that is its business.
         let _ = stream.write_all(&payload);
+        thread::sleep(wait);
     });
 }
 
@@ -148,6 +150,16 @@ impl FakeHyprland {
         Self::start_with_binds("[]", current_submap, events)
     }
 
+    /// Like [`FakeHyprland::start`], but the event socket stays open for
+    /// `open_for` after the last event before it closes.
+    pub fn start_open_for(
+        open_for: Duration,
+        current_submap: &str,
+        events: &[impl AsRef<[u8]>],
+    ) -> Self {
+        Self::start_inner("[]", current_submap, events, open_for)
+    }
+
     /// Like [`FakeHyprland::start`], with `binds_json` as the reply to
     /// `j/binds`.
     pub fn start_with_binds(
@@ -155,13 +167,25 @@ impl FakeHyprland {
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
     ) -> Self {
+        Self::start_inner(binds_json, current_submap, events, Duration::ZERO)
+    }
+
+    /// Starts a compositor answering `j/binds` with `binds_json` and
+    /// `submap` with `current_submap`, whose event socket plays `events`
+    /// and stays open for `open_for` before it closes.
+    fn start_inner(
+        binds_json: &str,
+        current_submap: &str,
+        events: &[impl AsRef<[u8]>],
+        open_for: Duration,
+    ) -> Self {
         let runtime_dir = tempfile::tempdir().unwrap();
         let instance = Self::instance_dir(runtime_dir.path());
         answer_requests(
             &instance.join(".socket.sock"),
             &[("submap", current_submap), ("j/binds", binds_json)],
         );
-        play_lines(&instance.join(".socket2.sock"), events);
+        play_lines(&instance.join(".socket2.sock"), events, open_for);
         Self { runtime_dir }
     }
 

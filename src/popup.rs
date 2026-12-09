@@ -102,6 +102,9 @@ impl Surface for WaylandPopup {
         match effect {
             Effect::Show(model) => state.show(&model),
             Effect::Hide => state.hide(),
+            // The daemon keeps time; a scheduled show reaches the surface
+            // as a Show once it is due.
+            Effect::ScheduleShow { .. } => {}
         }
     }
 }
