@@ -31,6 +31,8 @@ use crate::render::{self, Frame};
 /// The shm pool's first size in bytes, room for a 320x200 frame. It grows
 /// to fit larger frames.
 const POOL_SIZE: usize = 320 * 200 * 4;
+/// The output's corner the Popup sits in.
+const ANCHOR: Anchor = Anchor::BOTTOM.union(Anchor::RIGHT);
 /// The gap between the Popup and the anchored edges of the output.
 const MARGIN: i32 = 12;
 /// The layer surface's namespace, for compositor rules.
@@ -145,7 +147,7 @@ impl WaylandState {
             None,
         );
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+        layer.set_anchor(ANCHOR);
         // Margins on edges that are not anchored are ignored.
         layer.set_margin(MARGIN, MARGIN, MARGIN, MARGIN);
         layer.set_size(size.0, size.1);
