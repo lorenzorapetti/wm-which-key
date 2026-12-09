@@ -31,7 +31,8 @@ pub fn socket_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 
 /// The subscription the backend asks for. Umbriel answers it with the
 /// current state of each family, then a full snapshot on every change.
-pub(crate) const SUBSCRIBE: &[u8] = b"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n";
+pub(crate) const SUBSCRIBE: &[u8] =
+    b"{\"cmd\":\"subscribe\",\"events\":[\"submap\",\"outputs\"]}\n";
 
 /// The request for the effective `[keybinds]` table, as Umbriel merges it
 /// from the config file, its includes and runtime overrides.
@@ -283,13 +284,25 @@ fn modifier(name: &str) -> Option<Modifier> {
 enum Message {
     /// The top of the Submap stack, or None in the default layer.
     Submap(Option<String>),
+    /// Every connected output, including disabled ones.
+    Outputs(Vec<Output>),
+}
+
+/// One entry of the `outputs` snapshot, keeping only what the backend
+/// reads.
+#[derive(Deserialize)]
+struct Output {
+    /// The connector name, such as `DP-1`.
+    name: String,
+    focused: bool,
 }
 
 /// Connects to the IPC socket at `socket`, subscribes and starts the
-/// backend thread. The thread sends the Binds, then the Submap stack as
-/// Umbriel reports it, first its current state, and ends when the socket
-/// closes, which drops `tx` and closes the channel. On each Submap
-/// entered it fetches the Binds again and sends them if they changed.
+/// backend thread. The thread sends the Binds, then the Submap stack and
+/// the focused output as Umbriel reports them, first their current state,
+/// and ends when the socket closes, which drops `tx` and closes the
+/// channel. On each Submap entered it fetches the Binds again and sends
+/// them if they changed.
 pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle<()>> {
     // Subscribe before asking for the Binds, so that no change made in
     // between is lost.
@@ -307,13 +320,15 @@ pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle
 }
 
 /// Reads Umbriel's event stream from `stream` and sends each new Submap
-/// stack through `fetcher`, until the stream ends or the main loop has
-/// gone. On each Submap entered the Binds are fetched again after the
+/// stack and focused output through `fetcher`, until the stream ends or
+/// the main loop has gone. On each Submap entered the Binds are fetched again after the
 /// stack is sent, so that the Popup first shows the Binds it already has
 /// and is redrawn only if they changed.
 fn forward_changes(stream: UnixStream, fetcher: &mut BindsFetcher) {
     // None until Umbriel sends its current state, which is always sent on.
     let mut stack: Option<Vec<String>> = None;
+    // The output last sent as focused, None before any.
+    let mut focused: Option<String> = None;
     let mut lines = BufReader::new(stream);
     let mut bytes = Vec::new();
     loop {
@@ -327,8 +342,24 @@ fn forward_changes(stream: UnixStream, fetcher: &mut BindsFetcher) {
             }
         }
         // Replies and the other families are not events the backend reads.
-        let Ok(Message::Submap(top)) = serde_json::from_slice(&bytes) else {
-            continue;
+        let top = match serde_json::from_slice(&bytes) {
+            Ok(Message::Submap(top)) => top,
+            Ok(Message::Outputs(outputs)) => {
+                // Most snapshots change something other than focus; with
+                // no output focused, the Popup stays where it was.
+                let Some(output) = outputs.into_iter().find(|output| output.focused) else {
+                    continue;
+                };
+                if focused.as_ref() == Some(&output.name) {
+                    continue;
+                }
+                focused = Some(output.name.clone());
+                if !fetcher.send(BackendEvent::FocusedOutputChanged(output.name)) {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let next = rebuild(stack.as_deref().unwrap_or_default(), top);
         if stack.as_ref() == Some(&next) {
@@ -493,15 +524,17 @@ mod tests {
     }
 
     #[test]
-    fn it_subscribes_to_the_submap_family() {
+    fn it_subscribes_to_the_submap_and_outputs_families() {
         let umbriel = FakeUmbriel::start(&[]);
 
         events_from(&umbriel);
 
+        let subscription = "{\"cmd\":\"subscribe\",\"events\":[\"submap\",\"outputs\"]}\n";
         assert!(
             umbriel
                 .received()
-                .contains(&String::from_utf8(SUBSCRIBE.to_vec()).unwrap()),
+                .iter()
+                .any(|request| request == subscription),
             "{:?}",
             umbriel.received()
         );
@@ -546,6 +579,27 @@ mod tests {
                 stack(&[]),
                 stack(&["launch"]),
             ]
+        );
+    }
+
+    /// The focused output event for `name`.
+    fn focused(name: &str) -> BackendEvent {
+        BackendEvent::FocusedOutputChanged(name.into())
+    }
+
+    #[test]
+    fn the_focused_output_is_sent_when_focus_moves_to_another() {
+        // Recorded from a live Umbriel 1.0.0: two outputs created, then
+        // focus moved to the next one. Most snapshots change something
+        // other than focus.
+        let lines: Vec<&str> = include_str!("umbriel/testdata/outputs.jsonl")
+            .lines()
+            .collect();
+        let umbriel = FakeUmbriel::start(&lines);
+
+        assert_eq!(
+            events_from(&umbriel),
+            [focused("HEADLESS-1"), focused("DP-7")]
         );
     }
 
