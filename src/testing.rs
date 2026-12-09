@@ -198,6 +198,13 @@ impl FakeUmbriel {
     /// Like [`FakeUmbriel::start`], with `keybinds_reply` as the reply to
     /// `config-get keybinds`.
     pub fn start_with_keybinds(keybinds_reply: &str, lines: &[&str]) -> Self {
+        Self::start_reloading(&[keybinds_reply], lines)
+    }
+
+    /// Like [`FakeUmbriel::start`], but each `config-get keybinds` is
+    /// answered with the next of `keybinds_replies`, the last one again
+    /// once they run out, as an Umbriel whose keybinds are edited would.
+    pub fn start_reloading(keybinds_replies: &[&str], lines: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("umbriel.sock");
         let listener = bind(&socket);
@@ -205,20 +212,31 @@ impl FakeUmbriel {
             .iter()
             .flat_map(|line| line.bytes().chain(*b"\n"))
             .collect();
-        let keybinds: Vec<u8> = keybinds_reply.bytes().chain(*b"\n").collect();
+        let keybinds: Arc<Vec<Vec<u8>>> = Arc::new(
+            keybinds_replies
+                .iter()
+                .map(|reply| reply.bytes().chain(*b"\n").collect())
+                .collect(),
+        );
+        let keybinds_asked = Arc::new(Mutex::new(0));
         let requests = RequestLog::default();
         let log = Arc::clone(&requests);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let (events, keybinds, log) = (events.clone(), keybinds.clone(), Arc::clone(&log));
+                let (events, keybinds, log) =
+                    (events.clone(), Arc::clone(&keybinds), Arc::clone(&log));
+                let keybinds_asked = Arc::clone(&keybinds_asked);
                 thread::spawn(move || {
                     let mut request = String::new();
                     let _ = BufReader::new(&stream).read_line(&mut request);
                     let reply = if request.as_bytes() == umbriel::SUBSCRIBE {
                         events
                     } else if request.as_bytes() == umbriel::CONFIG_GET_KEYBINDS {
-                        keybinds
+                        let mut asked = keybinds_asked.lock().unwrap();
+                        let reply = keybinds.get(*asked).or(keybinds.last()).unwrap().clone();
+                        *asked += 1;
+                        reply
                     } else {
                         b"{\"err\":\"unknown command\"}\n".to_vec()
                     };
@@ -244,6 +262,15 @@ impl FakeUmbriel {
     /// order they arrived.
     pub fn received(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// How many times `request`, a request line with its newline, has
+    /// been asked so far.
+    pub fn times_asked(&self, request: &[u8]) -> usize {
+        self.received()
+            .iter()
+            .filter(|asked| asked.as_bytes() == request)
+            .count()
     }
 }
 
