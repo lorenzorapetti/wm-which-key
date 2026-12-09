@@ -26,10 +26,16 @@ const KEYCAP_PADDING_Y: i32 = 1;
 /// The Popup's pixels, sized to its content.
 #[derive(Debug)]
 pub struct Frame {
-    /// The width in pixels.
+    /// The width in logical pixels.
     pub width: u32,
-    /// The height in pixels.
+    /// The height in logical pixels.
     pub height: u32,
+    /// The width in buffer pixels: the logical width times the scale,
+    /// rounded.
+    pub buffer_width: u32,
+    /// The height in buffer pixels: the logical height times the scale,
+    /// rounded.
+    pub buffer_height: u32,
     /// How many Hints were cut to fit the available height, counted in
     /// the `… N more` row.
     #[cfg_attr(
@@ -37,7 +43,7 @@ pub struct Frame {
         expect(dead_code, reason = "the row shows the count; only tests read it back")
     )]
     pub hidden: usize,
-    /// Rows of `width` pixels with no padding between them, each pixel
+    /// Rows of `buffer_width` pixels with no padding between them, each pixel
     /// premultiplied ARGB in native byte order: `wl_shm`'s `Argb8888` on
     /// a little-endian machine.
     pub pixels: Vec<u8>,
@@ -52,12 +58,22 @@ pub struct Frame {
 ///
 /// Given an `available_height`, the rows that would make the frame taller
 /// collapse into a dim `… N more` row below the last that fits.
-pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>) -> Frame {
+///
+/// The layout is in logical pixels, the same at any `scale`; the pixels
+/// are drawn `scale` times larger, into a buffer of the logical size
+/// times `scale`, rounded.
+pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>, scale: f64) -> Frame {
     // Layouts only need a context for its font options; a 1x1 image is
     // enough to measure on, and they draw on any other context later.
     let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
         .expect("cairo allocates a 1x1 image");
     let scratch = cairo::Context::new(&scratch).expect("cairo draws on its own image");
+    // Hinted metrics snap glyph advances to whole logical pixels, which
+    // the scale then magnifies; unhinted, text keeps its width at any
+    // scale.
+    let mut options = cairo::FontOptions::new().expect("cairo allocates font options");
+    options.set_hint_metrics(cairo::HintMetrics::Off);
+    scratch.set_font_options(&options);
     let fonts = Fonts::new(theme);
     // The border, then the inset, between the edge and the content.
     let inset = px(theme.border_width) + px(theme.padding);
@@ -118,10 +134,18 @@ pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>) -> Fr
     let width = content_width + 2 * inset;
     let height = content_height + 2 * inset;
 
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
+    let scaled = |length: i32| (f64::from(length) * scale).round() as i32;
+    let (buffer_width, buffer_height) = (scaled(width), scaled(height));
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, buffer_width, buffer_height)
         .expect("cairo allocates the Popup's image");
     {
         let cr = cairo::Context::new(&surface).expect("cairo draws on its own image");
+        // Each axis by its own ratio, so the logical box fills the rounded
+        // buffer exactly.
+        cr.scale(
+            f64::from(buffer_width) / f64::from(width),
+            f64::from(buffer_height) / f64::from(height),
+        );
         draw_box(&cr, theme, width, height);
 
         if let Some(header) = &header {
@@ -146,6 +170,8 @@ pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>) -> Fr
     Frame {
         width: width as u32,
         height: height as u32,
+        buffer_width: buffer_width as u32,
+        buffer_height: buffer_height as u32,
         hidden,
         pixels: packed_pixels(&surface),
     }
@@ -656,7 +682,7 @@ mod tests {
 
     /// `model` rendered with no height cap.
     fn uncapped(model: &Model) -> Frame {
-        render(model, &Theme::default(), None)
+        render(model, &Theme::default(), None, 1.0)
     }
 
     fn hints(n: usize) -> Vec<Hint> {
@@ -704,7 +730,33 @@ mod tests {
         );
         assert_eq!(
             frame.pixels.len(),
-            (frame.width * frame.height * 4) as usize
+            (frame.buffer_width * frame.buffer_height * 4) as usize
+        );
+    }
+
+    #[test]
+    fn a_fractional_scale_renders_the_logical_size_scaled_and_rounded() {
+        let model = Model {
+            breadcrumb: vec![chip("apps", false), chip("launch", true)],
+            groups: vec![group(Heading::Actions, hints(3))],
+        };
+        let unscaled = render(&model, &Theme::default(), None, 1.0);
+
+        let scaled = render(&model, &Theme::default(), None, 1.5);
+
+        assert_eq!(
+            (scaled.width, scaled.height),
+            (unscaled.width, unscaled.height),
+            "the logical size does not depend on the scale"
+        );
+        let times_1_5 = |length: u32| (f64::from(length) * 1.5).round() as u32;
+        assert_eq!(
+            (scaled.buffer_width, scaled.buffer_height),
+            (times_1_5(unscaled.width), times_1_5(unscaled.height))
+        );
+        assert_eq!(
+            scaled.pixels.len(),
+            (scaled.buffer_width * scaled.buffer_height * 4) as usize
         );
     }
 
@@ -739,7 +791,7 @@ mod tests {
         );
         // Below the top padding, the bare frame's rows reappear at the
         // bottom of the headed one, pushed down by the header.
-        let row = bare.width as usize * 4;
+        let row = bare.buffer_width as usize * 4;
         let below_padding = inset() as usize * row;
         assert!(
             headed.pixels.ends_with(&bare.pixels[below_padding..]),
@@ -789,7 +841,7 @@ mod tests {
 
     /// The `n` rightmost columns of each of `frame`'s rows.
     fn right_columns(frame: &Frame, n: usize) -> Vec<&[u8]> {
-        let row = frame.width as usize * 4;
+        let row = frame.buffer_width as usize * 4;
         frame
             .pixels
             .chunks(row)
@@ -881,7 +933,7 @@ mod tests {
     fn hints_beyond_the_available_height_collapse_into_a_more_row() {
         let available = 300;
 
-        let frame = render(&alike_actions(40), &Theme::default(), Some(available));
+        let frame = render(&alike_actions(40), &Theme::default(), Some(available), 1.0);
 
         assert!(frame.height <= available, "{}", frame.height);
         assert!(frame.hidden > 0, "40 rows do not fit in {available} pixels");
@@ -889,7 +941,8 @@ mod tests {
         // those rows draws the same pixels above its bottom padding.
         let shown = uncapped(&alike_actions(40 - frame.hidden));
         assert_eq!(shown.width, frame.width);
-        let above_padding = (shown.height as usize - inset() as usize) * shown.width as usize * 4;
+        let above_padding =
+            (shown.height as usize - inset() as usize) * shown.buffer_width as usize * 4;
         assert!(
             frame.pixels[..above_padding] == shown.pixels[..above_padding],
             "the first {} rows are drawn as without a cap",
@@ -918,7 +971,7 @@ mod tests {
         let uncapped = uncapped(&model);
 
         for available in (120..uncapped.height).step_by(7) {
-            let frame = render(&model, &Theme::default(), Some(available));
+            let frame = render(&model, &Theme::default(), Some(available), 1.0);
 
             assert!(frame.height <= available, "{} > {available}", frame.height);
             assert!(
@@ -927,7 +980,7 @@ mod tests {
                 frame.hidden
             );
         }
-        let roomy = render(&model, &Theme::default(), Some(uncapped.height));
+        let roomy = render(&model, &Theme::default(), Some(uncapped.height), 1.0);
         assert_eq!(roomy.hidden, 0);
         assert!(
             roomy.pixels == uncapped.pixels,
@@ -941,7 +994,7 @@ mod tests {
             breadcrumb: vec![chip("apps", false), chip("launch", true)],
             groups: vec![group(Heading::Actions, hints(3))],
         };
-        let small = render(&model, &Theme::default(), None);
+        let small = render(&model, &Theme::default(), None, 1.0);
         let large = render(
             &model,
             &Theme {
@@ -949,6 +1002,7 @@ mod tests {
                 ..Theme::default()
             },
             None,
+            1.0,
         );
 
         assert!(
@@ -971,8 +1025,8 @@ mod tests {
             padding,
             ..Theme::default()
         };
-        let snug = render(&model, &theme(12), None);
-        let roomy = render(&model, &theme(30), None);
+        let snug = render(&model, &theme(12), None, 1.0);
+        let roomy = render(&model, &theme(30), None, 1.0);
 
         assert_eq!(
             (roomy.width, roomy.height),
@@ -987,11 +1041,12 @@ mod tests {
             max_width: 700,
             ..Theme::default()
         };
-        let short = render(&one_action("Copy", &["C"]), &theme, None);
+        let short = render(&one_action("Copy", &["C"]), &theme, None, 1.0);
         let long = render(
             &one_action(&"Open the terminal ".repeat(20), &["◆", "T"]),
             &theme,
             None,
+            1.0,
         );
 
         assert_eq!((short.width, long.width), (400, 700));
@@ -1004,8 +1059,8 @@ mod tests {
             border_width,
             ..Theme::default()
         };
-        let borderless = render(&model, &theme(0), None);
-        let bordered = render(&model, &theme(5), None);
+        let borderless = render(&model, &theme(0), None, 1.0);
+        let bordered = render(&model, &theme(5), None, 1.0);
 
         assert_eq!(
             (bordered.width, bordered.height),
@@ -1022,7 +1077,7 @@ mod tests {
         ]);
         let base = uncapped(&model);
         let size = |theme: Theme| {
-            let frame = render(&model, &theme, None);
+            let frame = render(&model, &theme, None, 1.0);
             (frame.width - base.width, frame.height - base.height)
         };
         let default = Theme::default();
@@ -1073,10 +1128,10 @@ mod tests {
             },
             ..Theme::default()
         };
-        let frame = render(&actions(1), &theme, None);
+        let frame = render(&actions(1), &theme, None, 1.0);
         // Premultiplied ARGB, little-endian: blue, green, red, alpha.
         let pixel = |x: u32, y: u32| {
-            let at = ((y * frame.width + x) * 4) as usize;
+            let at = ((y * frame.buffer_width + x) * 4) as usize;
             <[u8; 4]>::try_from(&frame.pixels[at..at + 4]).unwrap()
         };
         let middle = frame.height / 2;

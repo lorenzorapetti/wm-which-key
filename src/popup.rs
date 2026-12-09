@@ -8,11 +8,20 @@ use std::rc::Rc;
 
 use calloop::LoopHandle;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::{BindError, registry_queue_init};
 use smithay_client_toolkit::reexports::client::protocol::{wl_output, wl_shm, wl_surface};
-use smithay_client_toolkit::reexports::client::{Connection, QueueHandle};
+use smithay_client_toolkit::reexports::client::{Connection, Proxy as _, QueueHandle};
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::{self, WpViewport},
+    wp_viewporter::{self, WpViewporter},
+};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::shell::WaylandSurface as _;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -34,6 +43,8 @@ use crate::render::{self, Frame};
 const POOL_SIZE: usize = 320 * 200 * 4;
 /// The layer surface's namespace, for compositor rules.
 const NAMESPACE: &str = "wm-which-key";
+/// The denominator of a `wp_fractional_scale_v1` preferred scale.
+const FRACTIONAL_SCALE_DENOMINATOR: f64 = 120.0;
 
 /// The Popup on a Wayland compositor with the wlr layer shell.
 pub struct WaylandPopup {
@@ -58,6 +69,15 @@ impl WaylandPopup {
         let layer_shell = LayerShell::bind(&globals, &qh).map_err(bind_error("wlr layer shell"))?;
         let shm = Shm::bind(&globals, &qh).map_err(bind_error("wl_shm"))?;
         let pool = SlotPool::new(POOL_SIZE, &shm).map_err(io::Error::other)?;
+        // Without both, the Popup falls back to the integer scale.
+        let scaling_globals = globals
+            .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ScaleData)
+            .ok()
+            .zip(
+                globals
+                    .bind::<WpViewporter, _, _>(&qh, 1..=1, ScaleData)
+                    .ok(),
+            );
 
         let state = WaylandState {
             registry: RegistryState::new(&globals),
@@ -66,10 +86,13 @@ impl WaylandPopup {
             layer_shell,
             shm,
             pool,
+            scaling_globals,
             qh,
             placement: Placement::new(anchor, margin),
             theme,
             layer: None,
+            scaling: None,
+            scale: 1.0,
             requested_output: None,
             configured: false,
             output: None,
@@ -118,6 +141,9 @@ struct WaylandState {
     layer_shell: LayerShell,
     shm: Shm,
     pool: SlotPool,
+    /// The fractional scale manager and the viewporter, when the
+    /// compositor has both.
+    scaling_globals: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     qh: QueueHandle<WaylandState>,
     /// Where the layer surface sits on its output.
     placement: Placement,
@@ -125,6 +151,12 @@ struct WaylandState {
     theme: Theme,
     /// The layer surface, while the Popup is shown.
     layer: Option<LayerSurface>,
+    /// The layer surface's fractional scale and viewport, while it exists
+    /// and the compositor has the protocols.
+    scaling: Option<SurfaceScaling>,
+    /// The scale the Popup is drawn at: the surface's preferred fractional
+    /// scale, or its integer buffer scale without the protocols.
+    scale: f64,
     /// The connector name of the output the layer surface was asked for,
     /// if one was. A surface's output is fixed, so asking for another
     /// recreates it.
@@ -161,7 +193,7 @@ impl WaylandState {
         let (Some(layer), Some(model)) = (&self.layer, &self.model) else {
             return;
         };
-        let frame = render::render(model, &self.theme, self.available_height());
+        let frame = render::render(model, &self.theme, self.available_height(), self.scale);
         layer.set_size(frame.width, frame.height);
         self.frame = Some(frame);
         if self.configured {
@@ -215,6 +247,15 @@ impl WaylandState {
         layer.set_anchor(self.placement.edges());
         let [top, right, bottom, left] = self.placement.margins();
         layer.set_margin(top, right, bottom, left);
+        self.scaling = self
+            .scaling_globals
+            .as_ref()
+            .map(|(manager, viewporter)| SurfaceScaling {
+                fractional: manager.get_fractional_scale(layer.wl_surface(), &self.qh, ScaleData),
+                viewport: viewporter.get_viewport(layer.wl_surface(), &self.qh, ScaleData),
+            });
+        // A new surface starts at 1 until the compositor prefers another.
+        self.scale = 1.0;
         self.layer = Some(layer);
         self.requested_output = output.map(str::to_owned);
         self.configured = false;
@@ -224,6 +265,7 @@ impl WaylandState {
 
     /// Destroys the layer surface, which unmaps it.
     fn destroy_layer(&mut self) {
+        self.scaling = None;
         self.layer = None;
         self.requested_output = None;
         self.configured = false;
@@ -236,13 +278,22 @@ impl WaylandState {
         self.model = None;
     }
 
+    /// Draws the Popup at `scale` if it is not already at it.
+    fn set_scale(&mut self, scale: f64) {
+        if scale != self.scale {
+            self.scale = scale;
+            self.rerender();
+        }
+    }
+
     /// Copies the frame into a new shm buffer and commits it to the layer
-    /// surface. The surface takes the frame's size.
+    /// surface. The surface takes the frame's logical size: through the
+    /// viewport at a fractional scale, through the buffer scale otherwise.
     fn draw(&mut self) {
         let (Some(layer), Some(frame)) = (&self.layer, &self.frame) else {
             return;
         };
-        let (width, height) = (frame.width as i32, frame.height as i32);
+        let (width, height) = (frame.buffer_width as i32, frame.buffer_height as i32);
         let buffer = self
             .pool
             .create_buffer(width, height, width * 4, wl_shm::Format::Argb8888);
@@ -255,6 +306,14 @@ impl WaylandState {
         };
         canvas[..frame.pixels.len()].copy_from_slice(&frame.pixels);
         let surface = layer.wl_surface();
+        match &self.scaling {
+            Some(scaling) => scaling
+                .viewport
+                .set_destination(frame.width as i32, frame.height as i32),
+            // Integer scales only come with a surface that has buffer scales.
+            None if surface.version() >= 3 => surface.set_buffer_scale(self.scale as i32),
+            None => {}
+        }
         surface.damage_buffer(0, 0, width, height);
         if let Err(e) = buffer.attach_to(surface) {
             eprintln!("wm-which-key: could not attach the Popup buffer: {e}");
@@ -296,9 +355,17 @@ impl CompositorHandler for WaylandState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: i32,
+        surface: &wl_surface::WlSurface,
+        factor: i32,
     ) {
+        let ours = self
+            .layer
+            .as_ref()
+            .is_some_and(|layer| layer.wl_surface() == surface);
+        // A fractional scale, when there is one, is finer than this.
+        if ours && self.scaling.is_none() && surface.version() >= 3 {
+            self.set_scale(f64::from(factor));
+        }
     }
 
     fn transform_changed(
@@ -370,6 +437,81 @@ impl ProvidesRegistryState for WaylandState {
 
 delegate_registry!(WaylandState);
 delegate_dispatch2!(WaylandState);
+
+/// A layer surface's fractional scale and viewport, destroyed with it.
+struct SurfaceScaling {
+    fractional: WpFractionalScaleV1,
+    viewport: WpViewport,
+}
+
+impl Drop for SurfaceScaling {
+    fn drop(&mut self) {
+        self.fractional.destroy();
+        self.viewport.destroy();
+    }
+}
+
+/// The user data of the fractional scale and viewporter objects.
+struct ScaleData;
+
+impl Dispatch2<WpFractionalScaleV1, WaylandState> for ScaleData {
+    fn event(
+        &self,
+        state: &mut WaylandState,
+        fractional: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<WaylandState>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        let ours = state
+            .scaling
+            .as_ref()
+            .is_some_and(|scaling| &scaling.fractional == fractional);
+        if ours {
+            state.set_scale(f64::from(scale) / FRACTIONAL_SCALE_DENOMINATOR);
+        }
+    }
+}
+
+// The manager, the viewporter and a viewport send no events.
+impl Dispatch2<WpFractionalScaleManagerV1, WaylandState> for ScaleData {
+    fn event(
+        &self,
+        _: &mut WaylandState,
+        _: &WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<WaylandState>,
+    ) {
+    }
+}
+
+impl Dispatch2<WpViewporter, WaylandState> for ScaleData {
+    fn event(
+        &self,
+        _: &mut WaylandState,
+        _: &WpViewporter,
+        _: wp_viewporter::Event,
+        _: &Connection,
+        _: &QueueHandle<WaylandState>,
+    ) {
+    }
+}
+
+impl Dispatch2<WpViewport, WaylandState> for ScaleData {
+    fn event(
+        &self,
+        _: &mut WaylandState,
+        _: &WpViewport,
+        _: wp_viewport::Event,
+        _: &Connection,
+        _: &QueueHandle<WaylandState>,
+    ) {
+    }
+}
 
 /// Where the Popup sits on its output, as `[general] anchor` and
 /// `margin` ask.
