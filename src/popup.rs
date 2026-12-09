@@ -70,6 +70,7 @@ impl WaylandPopup {
             placement: Placement::new(anchor, margin),
             theme,
             layer: None,
+            requested_output: None,
             configured: false,
             output: None,
             model: None,
@@ -100,7 +101,7 @@ impl Surface for WaylandPopup {
     fn apply(&mut self, effect: Effect) {
         let mut state = self.state.borrow_mut();
         match effect {
-            Effect::Show(model) => state.show(&model),
+            Effect::Show { model, output } => state.show(&model, output.as_deref()),
             Effect::Hide => state.hide(),
             // The daemon keeps time; a scheduled show reaches the surface
             // as a Show once it is due.
@@ -124,6 +125,10 @@ struct WaylandState {
     theme: Theme,
     /// The layer surface, while the Popup is shown.
     layer: Option<LayerSurface>,
+    /// The connector name of the output the layer surface was asked for,
+    /// if one was. A surface's output is fixed, so asking for another
+    /// recreates it.
+    requested_output: Option<String>,
     /// Whether the compositor has configured the layer surface, so that a
     /// buffer may be attached to it.
     configured: bool,
@@ -136,12 +141,15 @@ struct WaylandState {
 }
 
 impl WaylandState {
-    /// Puts `model` on screen, creating the layer surface if there is
-    /// none.
-    fn show(&mut self, model: &Model) {
+    /// Puts `model` on screen on the output named `output`, creating the
+    /// layer surface if there is none or it was made for another output.
+    fn show(&mut self, model: &Model, output: Option<&str>) {
         self.model = Some(model.clone());
+        if self.layer.is_some() && self.requested_output.as_deref() != output {
+            self.destroy_layer();
+        }
         if self.layer.is_none() {
-            self.create_layer();
+            self.create_layer(output);
         }
         self.rerender();
     }
@@ -179,31 +187,52 @@ impl WaylandState {
         self.placement.available_height(height)
     }
 
-    /// Creates the layer surface, unconfigured and not yet committed.
-    fn create_layer(&mut self) {
+    /// The output whose `wl_output.name` is `name`, if there is one.
+    fn output_named(&self, name: &str) -> Option<wl_output::WlOutput> {
+        self.outputs.outputs().find(|output| {
+            self.outputs
+                .info(output)
+                .and_then(|info| info.name)
+                .as_deref()
+                == Some(name)
+        })
+    }
+
+    /// Creates the layer surface on the output named `output`,
+    /// unconfigured and not yet committed. With no such output the
+    /// compositor chooses one.
+    fn create_layer(&mut self, output: Option<&str>) {
         let surface = self.compositor.create_surface(&self.qh);
-        // No output: the compositor chooses one.
+        let on = output.and_then(|name| self.output_named(name));
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
             Layer::Overlay,
             Some(NAMESPACE),
-            None,
+            on.as_ref(),
         );
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_anchor(self.placement.edges());
         let [top, right, bottom, left] = self.placement.margins();
         layer.set_margin(top, right, bottom, left);
         self.layer = Some(layer);
+        self.requested_output = output.map(str::to_owned);
+        self.configured = false;
+        // Known at once when chosen here, so the first frame fits it.
+        self.output = on;
+    }
+
+    /// Destroys the layer surface, which unmaps it.
+    fn destroy_layer(&mut self) {
+        self.layer = None;
+        self.requested_output = None;
         self.configured = false;
         self.output = None;
     }
 
-    /// Destroys the layer surface, which unmaps it.
+    /// Takes the Popup off screen.
     fn hide(&mut self) {
-        self.layer = None;
-        self.configured = false;
-        self.output = None;
+        self.destroy_layer();
         self.model = None;
     }
 

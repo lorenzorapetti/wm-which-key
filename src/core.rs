@@ -11,9 +11,13 @@ use crate::hint::{self, Group, Model};
 /// What the Popup should do in answer to an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Put the Popup on screen showing this model, or redraw it with it if
-    /// it is already there.
-    Show(Model),
+    /// Put the Popup on screen showing `model`, or redraw it with it if it
+    /// is already there. It goes on the output with the connector name
+    /// `output`; with none, the compositor chooses.
+    Show {
+        model: Model,
+        output: Option<String>,
+    },
     /// Take the Popup off screen.
     Hide,
     /// Hand `tick` back to [`Core::tick`] once `after` has passed, to
@@ -54,6 +58,11 @@ pub struct Core {
     unmatched: BTreeSet<(String, Combo)>,
     /// Warnings not yet taken by [`Core::take_warnings`].
     warnings: Vec<String>,
+    /// The connector name of the focused output, once the backend says.
+    focused_output: Option<String>,
+    /// The connector name of the output the Popup is shown on, fixed from
+    /// when it comes on screen until it goes.
+    shown_on: Option<String>,
     /// Whether the Popup is shown, or scheduled to be.
     visibility: Visibility,
     /// The last tick handed out.
@@ -97,6 +106,11 @@ impl Core {
                 self.binds = binds.clone();
                 self.warn_of_unmatched_overrides();
                 (self.visibility == Visibility::Shown).then(|| self.show())
+            }
+            // Read at the next show.
+            BackendEvent::FocusedOutputChanged(name) => {
+                self.focused_output = Some(name.clone());
+                None
             }
         }
     }
@@ -148,15 +162,18 @@ impl Core {
         }
     }
 
-    /// Shows the Breadcrumb and the active Submap's Hints.
+    /// Shows the Breadcrumb and the active Submap's Hints: on the focused
+    /// output when the Popup comes on screen, and where it already is when
+    /// it is redrawn.
     fn show(&mut self) -> Effect {
+        if self.visibility != Visibility::Shown {
+            self.shown_on = self.focused_output.clone();
+        }
         self.visibility = Visibility::Shown;
-        Effect::Show(hint::model(
-            &self.stack,
-            &self.binds,
-            &self.overrides,
-            &self.general,
-        ))
+        Effect::Show {
+            model: hint::model(&self.stack, &self.binds, &self.overrides, &self.general),
+            output: self.shown_on.clone(),
+        }
     }
 }
 
@@ -173,10 +190,18 @@ mod tests {
 
     /// The Popup shown in the single Submap `name`, with no Hints.
     fn shown(name: &str) -> Effect {
-        Effect::Show(Model {
+        anywhere(Model {
             breadcrumb: vec![chip(name, true)],
             groups: Vec::new(),
         })
+    }
+
+    /// `model` shown where the compositor chooses.
+    fn anywhere(model: Model) -> Effect {
+        Effect::Show {
+            model,
+            output: None,
+        }
     }
 
     /// A core that shows the Popup as soon as a Submap is entered.
@@ -260,7 +285,7 @@ mod tests {
     /// The Popup shown in the single Submap `name` with `hints` as its
     /// only group, under Actions.
     fn actions(name: &str, hints: &[Hint]) -> Effect {
-        Effect::Show(Model {
+        anywhere(Model {
             breadcrumb: vec![chip(name, true)],
             groups: vec![Group {
                 heading: Heading::Actions,
@@ -313,7 +338,7 @@ mod tests {
     /// The Breadcrumb the Popup shows on entering `names`.
     fn breadcrumb(names: &[&str]) -> Vec<Chip> {
         match effects(&[stack(names)]).as_slice() {
-            [Effect::Show(model)] => model.breadcrumb.clone(),
+            [Effect::Show { model, .. }] => model.breadcrumb.clone(),
             effects => panic!("expected one Show, got {effects:?}"),
         }
     }
@@ -370,7 +395,7 @@ mod tests {
         let shown = effects(&[binds, stack(&["resize"])]);
 
         assert!(
-            matches!(&shown[..], [Effect::Show(model)] if model.groups[0].heading == Heading::Exit),
+            matches!(&shown[..], [Effect::Show { model, .. }] if model.groups[0].heading == Heading::Exit),
             "{shown:?}"
         );
     }
@@ -520,7 +545,7 @@ mod tests {
 
     /// The headings of the Popup's groups, each with its labels.
     fn headings(effect: Option<Effect>) -> Vec<(Heading, Vec<String>)> {
-        let Some(Effect::Show(model)) = effect else {
+        let Some(Effect::Show { model, .. }) = effect else {
             panic!("expected the Popup shown, got {effect:?}");
         };
         model
@@ -590,6 +615,65 @@ mod tests {
         core.handle(&stack(&["resize"]));
 
         assert_eq!(core.take_warnings(), [] as [String; 0]);
+    }
+
+    fn focused(name: &str) -> BackendEvent {
+        BackendEvent::FocusedOutputChanged(name.into())
+    }
+
+    /// The output the Popup is shown on by `effect`.
+    fn output_of(effect: &Effect) -> Option<&str> {
+        match effect {
+            Effect::Show { output, .. } => output.as_deref(),
+            effect => panic!("expected the Popup shown, got {effect:?}"),
+        }
+    }
+
+    #[test]
+    fn the_popup_opens_on_the_focused_output() {
+        let shown = effects(&[focused("DP-1"), stack(&["resize"])]);
+
+        assert_eq!(
+            shown.iter().map(output_of).collect::<Vec<_>>(),
+            [Some("DP-1")]
+        );
+    }
+
+    #[test]
+    fn focus_moving_while_hidden_opens_the_next_popup_there() {
+        let shown = effects(&[
+            focused("DP-1"),
+            stack(&["resize"]),
+            stack(&[]),
+            focused("HDMI-A-1"),
+            stack(&["resize"]),
+        ]);
+
+        assert_eq!(output_of(&shown[2]), Some("HDMI-A-1"));
+    }
+
+    #[test]
+    fn a_shown_popup_stays_on_its_output_when_focus_moves() {
+        let shown = effects(&[
+            focused("DP-1"),
+            stack(&["resize"]),
+            focused("HDMI-A-1"),
+            stack(&["layout"]),
+        ]);
+
+        assert_eq!(output_of(&shown[1]), Some("DP-1"));
+    }
+
+    #[test]
+    fn with_no_focused_output_the_compositor_chooses() {
+        let shown = effects(&[stack(&["resize"])]);
+
+        assert_eq!(output_of(&shown[0]), None);
+    }
+
+    #[test]
+    fn a_change_of_focus_alone_does_nothing() {
+        assert_eq!(effects(&[focused("DP-1"), focused("HDMI-A-1")]), []);
     }
 
     #[test]

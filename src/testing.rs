@@ -125,8 +125,27 @@ fn hypr_entry(
     )
 }
 
+/// One `j/monitors` entry, keeping the fields the backend reads among a
+/// few it does not.
+pub fn hypr_monitor(name: &str, focused: bool) -> String {
+    format!(
+        r#"{{"id": 0, "name": "{name}", "description": "Some Monitor", "width": 2560,
+"height": 1440, "x": 0, "y": 0, "activeWorkspace": {{"id": 1, "name": "1"}},
+"scale": 1.25, "focused": {focused}, "dpmsStatus": true}}"#
+    )
+}
+
 /// A `j/binds` reply holding `entries`.
 pub fn binds_json(entries: &[String]) -> String {
+    json_array(entries)
+}
+
+/// A `j/monitors` reply holding `entries`.
+pub fn monitors_json(entries: &[String]) -> String {
+    json_array(entries)
+}
+
+fn json_array(entries: &[String]) -> String {
     format!("[{}]", entries.join(",\n"))
 }
 
@@ -157,7 +176,7 @@ impl FakeHyprland {
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
     ) -> Self {
-        Self::start_inner("[]", current_submap, events, open_for)
+        Self::start_inner("[]", "[]", current_submap, events, open_for)
     }
 
     /// Like [`FakeHyprland::start`], with `binds_json` as the reply to
@@ -167,14 +186,22 @@ impl FakeHyprland {
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
     ) -> Self {
-        Self::start_inner(binds_json, current_submap, events, Duration::ZERO)
+        Self::start_inner(binds_json, "[]", current_submap, events, Duration::ZERO)
     }
 
-    /// Starts a compositor answering `j/binds` with `binds_json` and
-    /// `submap` with `current_submap`, whose event socket plays `events`
-    /// and stays open for `open_for` before it closes.
+    /// Like [`FakeHyprland::start`] in the default layer, with
+    /// `monitors_json` as the reply to `j/monitors`.
+    pub fn start_with_monitors(monitors_json: &str, events: &[impl AsRef<[u8]>]) -> Self {
+        Self::start_inner("[]", monitors_json, "default", events, Duration::ZERO)
+    }
+
+    /// Starts a compositor answering `j/binds` with `binds_json`,
+    /// `j/monitors` with `monitors_json` and `submap` with
+    /// `current_submap`, whose event socket plays `events` and stays open
+    /// for `open_for` before it closes.
     fn start_inner(
         binds_json: &str,
+        monitors_json: &str,
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
         open_for: Duration,
@@ -183,7 +210,11 @@ impl FakeHyprland {
         let instance = Self::instance_dir(runtime_dir.path());
         answer_requests(
             &instance.join(".socket.sock"),
-            &[("submap", current_submap), ("j/binds", binds_json)],
+            &[
+                ("submap", current_submap),
+                ("j/binds", binds_json),
+                ("j/monitors", monitors_json),
+            ],
         );
         play_lines(&instance.join(".socket2.sock"), events, open_for);
         Self { runtime_dir }

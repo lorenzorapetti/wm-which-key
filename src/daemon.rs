@@ -277,12 +277,15 @@ mod tests {
 
     /// The Popup shown in the single Submap `name`, with no Hints.
     fn shown(name: &str) -> Effect {
-        Effect::Show(Model {
-            breadcrumb: vec![Chip {
-                name: name.into(),
-                active: true,
-            }],
-            groups: Vec::new(),
-        })
+        Effect::Show {
+            model: Model {
+                breadcrumb: vec![Chip {
+                    name: name.into(),
+                    active: true,
+                }],
+                groups: Vec::new(),
+            },
+            output: None,
+        }
     }
 }

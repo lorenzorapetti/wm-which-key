@@ -6,6 +6,10 @@ pub mod hyprland;
 use crate::config::Combo;
 
 /// What a backend reports. Each event carries the full current state.
+#[allow(
+    clippy::enum_variant_names,
+    reason = "each event names the state that changed, as the spec does"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
     /// The Submap stack, outermost first. Empty means the default layer.
@@ -13,6 +17,8 @@ pub enum BackendEvent {
     /// Every effective Bind: a Bind active in several Submaps appears once
     /// for each of them.
     BindsChanged(Vec<Bind>),
+    /// The connector name of the output that has focus, such as `DP-1`.
+    FocusedOutputChanged(String),
 }
 
 /// A key combination the compositor maps to an action, standardised across

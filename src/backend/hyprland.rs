@@ -64,12 +64,31 @@ impl Sockets {
         }))
     }
 
+    /// The connector name of the focused monitor, from `j/monitors`, or
+    /// None when no monitor has focus.
+    fn focused_output(&self) -> io::Result<Option<String>> {
+        let reply = self.request("j/monitors")?;
+        let monitors: Vec<HyprMonitor> = serde_json::from_str(&reply)?;
+        Ok(monitors
+            .into_iter()
+            .find(|monitor| monitor.focused)
+            .map(|monitor| monitor.name))
+    }
+
     /// Every effective Bind, from `j/binds`.
     fn binds(&self) -> io::Result<Vec<Bind>> {
         let reply = self.request("j/binds")?;
         let binds: Vec<HyprBind> = serde_json::from_str(&reply)?;
         Ok(effective_binds(binds))
     }
+}
+
+/// One entry of `j/monitors`, keeping only the fields the backend reads.
+#[derive(Deserialize)]
+struct HyprMonitor {
+    /// The connector name, as `wl_output.name` gives it.
+    name: String,
+    focused: bool,
 }
 
 /// One entry of `j/binds`, keeping only the fields the backend reads.
@@ -192,31 +211,40 @@ pub fn spawn(sockets: Sockets, tx: Sender<BackendEvent>) -> io::Result<JoinHandl
     let events = UnixStream::connect(&sockets.events)?;
     thread::Builder::new()
         .name("hyprland-backend".into())
-        .spawn(move || forward_submap_changes(&sockets, events, &tx))
+        .spawn(move || forward_changes(&sockets, events, &tx))
 }
 
-fn forward_submap_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<BackendEvent>) {
+fn forward_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<BackendEvent>) {
     // A send fails only once the main loop has gone, so stop with it.
-    let send = |stack: &[String]| {
-        tx.send(BackendEvent::SubmapStackChanged(stack.to_vec()))
-            .is_ok()
-    };
+    let send = |event: BackendEvent| tx.send(event).is_ok();
 
     // Binds go first, so that the first Submap already has them.
     match sockets.binds() {
         Ok(binds) => {
-            if tx.send(BackendEvent::BindsChanged(binds)).is_err() {
+            if !send(BackendEvent::BindsChanged(binds)) {
                 return;
             }
         }
         Err(e) => eprintln!("wm-which-key: could not fetch the Hyprland binds: {e}"),
     }
 
+    // The output goes before the Submap, so that the first Popup is
+    // already on it. With none, the compositor chooses.
+    match sockets.focused_output() {
+        Ok(Some(name)) => {
+            if !send(BackendEvent::FocusedOutputChanged(name)) {
+                return;
+            }
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("wm-which-key: could not query the focused Hyprland monitor: {e}"),
+    }
+
     let mut stack = sockets.current_stack().unwrap_or_else(|e| {
         eprintln!("wm-which-key: could not query the current Hyprland submap: {e}");
         Vec::new()
     });
-    if !send(&stack) {
+    if !send(BackendEvent::SubmapStackChanged(stack.clone())) {
         return;
     }
 
@@ -239,17 +267,27 @@ fn forward_submap_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<Bac
         let Some((event, data)) = line.split_once(">>") else {
             continue;
         };
-        if event == "submap" {
-            // Hyprland repeats the event when the active Submap is entered
-            // again; only a real change is worth sending.
-            let next = stack_of(data);
-            if next == stack {
-                continue;
+        let sent = match event {
+            "focusedmon" => {
+                // `MON,WS`: connector names hold no comma, workspace names
+                // may.
+                let name = data.split_once(',').map_or(data, |(name, _)| name);
+                send(BackendEvent::FocusedOutputChanged(name.to_owned()))
             }
-            stack = next;
-            if !send(&stack) {
-                return;
+            "submap" => {
+                // Hyprland repeats the event when the active Submap is
+                // entered again; only a real change is worth sending.
+                let next = stack_of(data);
+                if next == stack {
+                    continue;
+                }
+                stack = next;
+                send(BackendEvent::SubmapStackChanged(stack.clone()))
             }
+            _ => true,
+        };
+        if !sent {
+            return;
         }
     }
 }
@@ -263,7 +301,9 @@ mod tests {
 
     use super::*;
     use crate::backend::{Bind, Kind, Modifier};
-    use crate::testing::{FakeHyprland, binds_json, hypr_bind, hypr_dispatcher_bind};
+    use crate::testing::{
+        FakeHyprland, binds_json, hypr_bind, hypr_dispatcher_bind, hypr_monitor, monitors_json,
+    };
 
     /// What the main loop has received from the backend so far.
     #[derive(Default)]
@@ -557,6 +597,57 @@ mod tests {
         );
 
         assert_eq!(stacks_from(&hyprland), [stack(&[]), stack(&["odd>>name"])]);
+    }
+
+    /// The focused outputs the backend sent, in order.
+    fn outputs_from(hyprland: &FakeHyprland) -> Vec<BackendEvent> {
+        events_from(hyprland)
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::FocusedOutputChanged(_)))
+            .collect()
+    }
+
+    fn focused(name: &str) -> BackendEvent {
+        BackendEvent::FocusedOutputChanged(name.into())
+    }
+
+    #[test]
+    fn startup_sends_the_focused_monitor_before_the_submap() {
+        let monitors =
+            monitors_json(&[hypr_monitor("DP-1", false), hypr_monitor("HDMI-A-1", true)]);
+        let hyprland = FakeHyprland::start_with_monitors(&monitors, &[] as &[&str]);
+
+        assert_eq!(
+            events_from(&hyprland)[1..],
+            [focused("HDMI-A-1"), stack(&[])]
+        );
+    }
+
+    #[test]
+    fn moving_focus_to_another_monitor_sends_it() {
+        let monitors =
+            monitors_json(&[hypr_monitor("DP-1", true), hypr_monitor("HDMI-A-1", false)]);
+        let hyprland = FakeHyprland::start_with_monitors(
+            &monitors,
+            &[
+                "focusedmon>>HDMI-A-1,2",
+                "workspace>>2",
+                "focusedmon>>DP-1,1",
+            ],
+        );
+
+        assert_eq!(
+            outputs_from(&hyprland),
+            [focused("DP-1"), focused("HDMI-A-1"), focused("DP-1")]
+        );
+    }
+
+    #[test]
+    fn no_focused_monitor_sends_no_output() {
+        let monitors = monitors_json(&[hypr_monitor("DP-1", false)]);
+        let hyprland = FakeHyprland::start_with_monitors(&monitors, &[] as &[&str]);
+
+        assert_eq!(outputs_from(&hyprland), []);
     }
 
     #[test]
