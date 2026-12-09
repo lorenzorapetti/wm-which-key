@@ -830,6 +830,15 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_must_be_hyprland_or_umbriel() {
+        let error = parse("[general]\nbackend = \"sway\"\n").unwrap_err();
+
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("hyprland"), "{error}");
+        assert!(error.message.contains("umbriel"), "{error}");
+    }
+
+    #[test]
     fn an_anchor_must_be_one_of_the_nine() {
         let error = parse("[general]\nanchor = \"middle\"\n").unwrap_err();
 

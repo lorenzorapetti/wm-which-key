@@ -8,7 +8,8 @@ mod render;
 #[cfg(test)]
 mod testing;
 
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use backend::hyprland::Sockets;
@@ -32,6 +33,24 @@ fn main() -> ExitCode {
         },
         None => config::Config::default(),
     };
+    let backend = match backend::detect(
+        config.general.backend,
+        |name| std::env::var_os(name),
+        is_socket,
+    ) {
+        Ok(backend) => backend,
+        Err(e) => {
+            eprintln!("wm-which-key: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match backend {
+        config::Backend::Hyprland => {}
+        config::Backend::Umbriel => {
+            eprintln!("wm-which-key: the Umbriel backend is not supported yet");
+            return ExitCode::FAILURE;
+        }
+    }
     let sockets = match Sockets::from_env() {
         Ok(sockets) => sockets,
         Err(missing) => {
@@ -63,6 +82,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Whether a Unix socket is at `path`.
+fn is_socket(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
 /// The `config.toml` to read: the one `--config <path>` names, else the
