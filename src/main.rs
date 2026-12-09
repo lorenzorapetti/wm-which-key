@@ -42,13 +42,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut popup = match WaylandPopup::connect(config.general.anchor, config.general.margin) {
-        Ok(popup) => popup,
-        Err(e) => {
-            eprintln!("wm-which-key: could not set up the Popup on Wayland: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut popup =
+        match WaylandPopup::connect(config.general.anchor, config.general.margin, config.theme) {
+            Ok(popup) => popup,
+            Err(e) => {
+                eprintln!("wm-which-key: could not set up the Popup on Wayland: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     match daemon::run(sockets, config.general, &mut popup, &mut std::io::stderr()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

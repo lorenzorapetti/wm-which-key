@@ -23,7 +23,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 
-use crate::config::{Anchor, Margin};
+use crate::config::{Anchor, Margin, Theme};
 use crate::core::Effect;
 use crate::daemon::Surface;
 use crate::hint::Model;
@@ -45,8 +45,8 @@ pub struct WaylandPopup {
 impl WaylandPopup {
     /// Connects to the compositor named by the environment and binds the
     /// globals the Popup needs. The Popup will sit at `anchor`, `margin`
-    /// away from the anchored edges.
-    pub fn connect(anchor: Anchor, margin: Margin) -> io::Result<Self> {
+    /// away from the anchored edges, and look as `theme` says.
+    pub fn connect(anchor: Anchor, margin: Margin, theme: Theme) -> io::Result<Self> {
         let conn = Connection::connect_to_env().map_err(io::Error::other)?;
         let (globals, queue) = registry_queue_init(&conn).map_err(io::Error::other)?;
         let qh = queue.handle();
@@ -68,6 +68,7 @@ impl WaylandPopup {
             pool,
             qh,
             placement: Placement::new(anchor, margin),
+            theme,
             layer: None,
             configured: false,
             output: None,
@@ -119,6 +120,8 @@ struct WaylandState {
     qh: QueueHandle<WaylandState>,
     /// Where the layer surface sits on its output.
     placement: Placement,
+    /// How the Popup looks.
+    theme: Theme,
     /// The layer surface, while the Popup is shown.
     layer: Option<LayerSurface>,
     /// Whether the compositor has configured the layer surface, so that a
@@ -150,7 +153,7 @@ impl WaylandState {
         let (Some(layer), Some(model)) = (&self.layer, &self.model) else {
             return;
         };
-        let frame = render::render(model, self.available_height());
+        let frame = render::render(model, &self.theme, self.available_height());
         layer.set_size(frame.width, frame.height);
         self.frame = Some(frame);
         if self.configured {

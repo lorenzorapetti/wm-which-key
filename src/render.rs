@@ -2,41 +2,11 @@
 
 use pangocairo::{cairo, pango};
 
+use crate::config::{Colour, Theme};
 use crate::hint::{Chip, Group, Heading, Model};
 
-/// The text's font.
-const FONT: &str = "Sans 11";
-/// The group headings' font, smaller than the text's.
-const HEADING_FONT: &str = "Sans Bold 8";
-/// The Popup's least width, padding included, in logical pixels.
-const MIN_WIDTH: i32 = 0;
-/// The Popup's greatest width, padding included, in logical pixels.
-/// Overlong labels are ellipsised to fit it.
-const MAX_WIDTH: i32 = 480;
-/// The space between the Popup's edge and its rows, in pixels.
-const PADDING: i32 = 12;
-/// The space between two rows, and between a heading and its first row.
-const ROW_GAP: i32 = 4;
-/// The space between the last row of a group and the next heading.
-const SECTION_GAP: i32 = 10;
-/// The least space between a label and its keys.
-const COLUMN_GAP: i32 = 24;
 /// The mark after the label of a Hint that enters a Submap.
 const ENTERS_MARK: &str = " ▸";
-/// The Popup's fill: Catppuccin Mocha base.
-const BACKGROUND: Rgb = Rgb(0x1e, 0x1e, 0x2e);
-/// The headings' colour: Catppuccin Mocha subtext 0.
-const HEADING: Rgb = Rgb(0xa6, 0xad, 0xc8);
-/// The colour of Action labels: Catppuccin Mocha text.
-const LABEL: Rgb = Rgb(0xcd, 0xd6, 0xf4);
-/// The colour of labels that enter a Submap: Catppuccin Mocha mauve.
-const SUBMAP: Rgb = Rgb(0xcb, 0xa6, 0xf7);
-/// The colour of labels that leave the Submap: Catppuccin Mocha red.
-const EXIT: Rgb = Rgb(0xf3, 0x8b, 0xa8);
-/// The colour of the `… N more` row: Catppuccin Mocha overlay 1.
-const MORE: Rgb = Rgb(0x7f, 0x84, 0x9c);
-/// The Breadcrumb chips' font.
-const CHIP_FONT: &str = "Sans 9";
 /// The space between a chip's text and its left and right edges.
 const CHIP_PADDING_X: i32 = 8;
 /// The space between a chip's text and its top and bottom edges.
@@ -48,43 +18,10 @@ const CHIP_GAP: i32 = 6;
 const CHIP_ELLIPSIS: &str = "…";
 /// What joins two chips.
 const CHIP_SEPARATOR: &str = "›";
-/// The active chip's fill: Catppuccin Mocha mauve.
-const CHIP_ACTIVE_FILL: Rgb = Rgb(0xcb, 0xa6, 0xf7);
-/// The active chip's text: Catppuccin Mocha base.
-const CHIP_ACTIVE_TEXT: Rgb = Rgb(0x1e, 0x1e, 0x2e);
-/// The enclosing chips' fill: Catppuccin Mocha surface 0.
-const CHIP_DIM_FILL: Rgb = Rgb(0x31, 0x32, 0x44);
-/// The enclosing chips' text: Catppuccin Mocha overlay 1.
-const CHIP_DIM_TEXT: Rgb = Rgb(0x7f, 0x84, 0x9c);
-/// The separators' colour: Catppuccin Mocha overlay 0.
-const CHIP_SEPARATOR_COLOUR: Rgb = Rgb(0x6c, 0x70, 0x86);
-/// The keycaps' font.
-const KEYCAP_FONT: &str = "Monospace 10";
-/// The space between two keycaps.
-const KEYCAP_GAP: i32 = 4;
 /// The space between a keycap's text and its left and right edges.
 const KEYCAP_PADDING_X: i32 = 5;
 /// The space between a keycap's text and its top and bottom edges.
 const KEYCAP_PADDING_Y: i32 = 1;
-/// The radius of a keycap's corners.
-const KEYCAP_RADIUS: f64 = 4.0;
-/// The keycaps' text colour: Catppuccin Mocha blue.
-const KEYCAP_TEXT: Rgb = Rgb(0x89, 0xb4, 0xfa);
-/// The keycaps' fill: Catppuccin Mocha surface 0.
-const KEYCAP_FILL: Rgb = Rgb(0x31, 0x32, 0x44);
-/// The keycaps' border: Catppuccin Mocha surface 1.
-const KEYCAP_BORDER: Rgb = Rgb(0x45, 0x47, 0x5a);
-
-/// An opaque colour, one byte per channel.
-#[derive(Clone, Copy)]
-struct Rgb(u8, u8, u8);
-
-impl Rgb {
-    fn set_on(self, cr: &cairo::Context) {
-        let channel = |c: u8| f64::from(c) / 255.0;
-        cr.set_source_rgb(channel(self.0), channel(self.1), channel(self.2));
-    }
-}
 
 /// The Popup's pixels, sized to its content.
 #[derive(Debug)]
@@ -109,23 +46,26 @@ pub struct Frame {
 /// Draws the background, the Breadcrumb as a header of chips, then each
 /// group: a small uppercase heading, then one row per Hint, the label on
 /// the left and its keycaps right-aligned, into a frame just big enough to
-/// hold them, between `MIN_WIDTH` and `MAX_WIDTH` wide. Labels too long
+/// hold them, between the theme's `min_width` and `max_width` wide. Labels too long
 /// for the maximum are ellipsised, and so is the Breadcrumb from the left;
 /// keycaps are never cut, so the widest ones may push past it.
 ///
 /// Given an `available_height`, the rows that would make the frame taller
 /// collapse into a dim `… N more` row below the last that fits.
-pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
+pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>) -> Frame {
     // Layouts only need a context for its font options; a 1x1 image is
     // enough to measure on, and they draw on any other context later.
     let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
         .expect("cairo allocates a 1x1 image");
     let scratch = cairo::Context::new(&scratch).expect("cairo draws on its own image");
-    let mut header = Header::new(&scratch, &model.breadcrumb);
-    let mut lines = lay_out(&scratch, &model.groups);
+    let fonts = Fonts::new(theme);
+    // The border, then the inset, between the edge and the content.
+    let inset = px(theme.border_width) + px(theme.padding);
+    let mut header = Header::new(&scratch, &fonts.text, &model.breadcrumb);
+    let mut lines = lay_out(&scratch, theme, &fonts, &model.groups);
     // The header, then a section's gap before the first group, if any.
     let header_height = match &header {
-        Some(header) if !lines.is_empty() => header.height + SECTION_GAP,
+        Some(header) if !lines.is_empty() => header.height + px(theme.section_gap),
         Some(header) => header.height,
         None => 0,
     };
@@ -133,8 +73,11 @@ pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
         let available = i32::try_from(available).unwrap_or(i32::MAX);
         cut(
             &scratch,
+            &fonts.text,
+            theme.dim_color,
+            px(theme.row_gap),
             &mut lines,
-            available - 2 * PADDING - header_height,
+            available - 2 * inset - header_height,
         )
     });
     let rows = lines.iter().filter_map(|line| line.keys.as_ref());
@@ -145,7 +88,7 @@ pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
         .max();
     let keys_width = rows.map(Keycaps::width).max();
     let rows_width = match (label_width, keys_width) {
-        (Some(label), Some(keys)) => label + COLUMN_GAP + keys,
+        (Some(label), Some(keys)) => label + px(theme.label_gap) + keys,
         _ => 0,
     };
     let headings_width = lines
@@ -157,39 +100,43 @@ pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
     let header_width = header.as_ref().map_or(0, Header::width);
     let natural_width = rows_width.max(headings_width).max(header_width);
     // Keycaps are never cut, so the widest ones may push past the maximum.
-    let content_width = ((natural_width + 2 * PADDING).clamp(MIN_WIDTH, MAX_WIDTH) - 2 * PADDING)
+    let content_width = ((natural_width + 2 * inset)
+        // Not `clamp`, which panics when the minimum is above the maximum;
+        // the minimum wins then.
+        .min(px(theme.max_width))
+        .max(px(theme.min_width))
+        - 2 * inset)
         .max(keys_width.unwrap_or(0));
     for line in &mut lines {
-        line.fit(content_width);
+        line.fit(content_width, px(theme.label_gap));
     }
     if let Some(header) = &mut header {
         header.fit(&scratch, content_width);
     }
     let lines_height = height_of(&lines);
     let content_height = header_height + lines_height;
-    let width = content_width + 2 * PADDING;
-    let height = content_height + 2 * PADDING;
+    let width = content_width + 2 * inset;
+    let height = content_height + 2 * inset;
 
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .expect("cairo allocates the Popup's image");
     {
         let cr = cairo::Context::new(&surface).expect("cairo draws on its own image");
-        BACKGROUND.set_on(&cr);
-        cr.paint().expect("cairo paints its own image");
+        draw_box(&cr, theme, width, height);
 
         if let Some(header) = &header {
-            header.draw(&cr, PADDING, PADDING);
+            header.draw(&cr, theme, inset, inset);
         }
-        let mut y = PADDING + header_height;
+        let mut y = inset + header_height;
         for line in &lines {
             y += line.gap_above;
             let label_y = y + (line.height - line.label_height) / 2;
-            cr.move_to(f64::from(PADDING), f64::from(label_y));
-            line.colour.set_on(&cr);
+            cr.move_to(f64::from(inset), f64::from(label_y));
+            set_colour(&cr, line.colour);
             pangocairo::functions::show_layout(&cr, &line.label);
             if let Some(keys) = &line.keys {
                 let keys_y = y + (line.height - keys.height) / 2;
-                keys.draw(&cr, width - PADDING - keys.width(), keys_y);
+                keys.draw(&cr, theme, width - inset - keys.width(), keys_y);
             }
             y += line.height;
         }
@@ -204,12 +151,93 @@ pub fn render(model: &Model, available_height: Option<u32>) -> Frame {
     }
 }
 
+/// Draws the Popup's box, `width` by `height` pixels: its border, then its
+/// background inside it, both with the theme's rounded corners. The
+/// corners outside stay transparent.
+fn draw_box(cr: &cairo::Context, theme: &Theme, width: i32, height: i32) {
+    let (width, height) = (f64::from(width), f64::from(height));
+    let radius = f64::from(theme.border_radius);
+    let border = f64::from(theme.border_width);
+    // Each fill replaces what is under it, so a translucent background
+    // doesn't show the border through.
+    cr.set_operator(cairo::Operator::Source);
+    if border > 0.0 {
+        rounded_rectangle(cr, 0.0, 0.0, width, height, radius);
+        set_colour(cr, theme.border_color);
+        cr.fill().expect("cairo fills on its own image");
+    }
+    rounded_rectangle(
+        cr,
+        border,
+        border,
+        (width - 2.0 * border).max(0.0),
+        (height - 2.0 * border).max(0.0),
+        (radius - border).max(0.0),
+    );
+    set_colour(cr, theme.background);
+    cr.fill().expect("cairo fills on its own image");
+    cr.set_operator(cairo::Operator::Over);
+}
+
+/// Makes `colour` the source `cr` draws with.
+fn set_colour(cr: &cairo::Context, colour: Colour) {
+    let channel = |c: u8| f64::from(c) / 255.0;
+    cr.set_source_rgba(
+        channel(colour.r),
+        channel(colour.g),
+        channel(colour.b),
+        channel(colour.a),
+    );
+}
+
+/// `length` logical pixels as a drawing coordinate.
+fn px(length: u32) -> i32 {
+    i32::try_from(length).unwrap_or(i32::MAX)
+}
+
+/// The Popup's fonts, from the theme's family names and sizes. Pango
+/// hands the families to fontconfig, which resolves aliases such as
+/// `sans-serif` and falls back for missing glyphs.
+struct Fonts {
+    /// Labels, the Breadcrumb and the `… N more` row.
+    text: pango::FontDescription,
+    /// The group headings.
+    heading: pango::FontDescription,
+    /// The keycaps.
+    keycap: pango::FontDescription,
+}
+
+impl Fonts {
+    /// The fonts `theme` names: its families at its sizes.
+    fn new(theme: &Theme) -> Self {
+        Self {
+            text: font(&theme.font_family, theme.font_size, pango::Weight::Normal),
+            heading: font(&theme.font_family, theme.heading_size, pango::Weight::Bold),
+            keycap: font(
+                &theme.keycap_font_family,
+                theme.font_size,
+                pango::Weight::Normal,
+            ),
+        }
+    }
+}
+
+/// The font of `family`, a family name or a comma-separated list of them,
+/// at `size` points and `weight`.
+fn font(family: &str, size: f64, weight: pango::Weight) -> pango::FontDescription {
+    let mut font = pango::FontDescription::new();
+    font.set_family(family);
+    font.set_size((size * f64::from(pango::SCALE)).round() as i32);
+    font.set_weight(weight);
+    font
+}
+
 /// One line of the Popup, laid out but not yet placed: a heading, or a
 /// Hint's row.
 struct Line {
     /// The heading, or the Hint's label.
     label: pango::Layout,
-    colour: Rgb,
+    colour: Colour,
     /// The Hint's keycaps; a heading has none.
     keys: Option<Keycaps>,
     /// The label's width in pixels.
@@ -223,13 +251,14 @@ struct Line {
 }
 
 impl Line {
-    /// Ellipsises the label at its end if the line is wider than `width`
-    /// pixels. The keycaps are never cut.
-    fn fit(&mut self, width: i32) {
+    /// Ellipsises the label at its end if the line, with `label_gap` pixels
+    /// between the label and the keycaps, is wider than `width` pixels. The
+    /// keycaps are never cut.
+    fn fit(&mut self, width: i32, label_gap: i32) {
         let keys = self
             .keys
             .as_ref()
-            .map_or(0, |keys| keys.width() + COLUMN_GAP);
+            .map_or(0, |keys| keys.width() + label_gap);
         let room = (width - keys).max(0);
         if self.label_width <= room {
             return;
@@ -250,38 +279,36 @@ fn ellipsise(layout: &pango::Layout, width: i32) {
 }
 
 /// Lays out each group's heading and its Hints' labels and keys, in order,
-/// measuring on `cr`.
-fn lay_out(cr: &cairo::Context, groups: &[Group]) -> Vec<Line> {
-    let font = pango::FontDescription::from_string(FONT);
-    let heading_font = pango::FontDescription::from_string(HEADING_FONT);
-    let keycap_font = pango::FontDescription::from_string(KEYCAP_FONT);
+/// in `fonts` and spaced as `theme` says, measuring on `cr`.
+fn lay_out(cr: &cairo::Context, theme: &Theme, fonts: &Fonts, groups: &[Group]) -> Vec<Line> {
     let text = |text: &str, font: &pango::FontDescription| layout(cr, text, font);
 
     let mut lines = Vec::new();
     for (i, group) in groups.iter().enumerate() {
-        let heading = text(&group.heading.text().to_uppercase(), &heading_font);
+        let heading = text(&group.heading.text().to_uppercase(), &fonts.heading);
         let (label_width, height) = heading.pixel_size();
         lines.push(Line {
             label: heading,
-            colour: HEADING,
+            colour: theme.heading_color,
             keys: None,
             label_width,
             label_height: height,
             height,
-            gap_above: if i == 0 { 0 } else { SECTION_GAP },
+            gap_above: if i == 0 { 0 } else { px(theme.section_gap) },
         });
         let (colour, mark) = match group.heading {
-            Heading::Submaps => (SUBMAP, ENTERS_MARK),
-            Heading::Actions => (LABEL, ""),
-            Heading::Exit => (EXIT, ""),
+            Heading::Submaps => (theme.submap_color, ENTERS_MARK),
+            Heading::Actions => (theme.foreground, ""),
+            Heading::Exit => (theme.exit_color, ""),
         };
         for hint in &group.hints {
-            let label = text(&format!("{}{mark}", hint.label), &font);
+            let label = text(&format!("{}{mark}", hint.label), &fonts.text);
             let keys = Keycaps::new(
                 hint.keys
                     .iter()
-                    .map(|keycap| text(keycap, &keycap_font))
+                    .map(|keycap| text(keycap, &fonts.keycap))
                     .collect(),
+                px(theme.keycap_gap),
             );
             let (label_width, label_height) = label.pixel_size();
             let height = label_height.max(keys.height);
@@ -292,7 +319,7 @@ fn lay_out(cr: &cairo::Context, groups: &[Group]) -> Vec<Line> {
                 label_width,
                 label_height,
                 height,
-                gap_above: ROW_GAP,
+                gap_above: px(theme.row_gap),
             });
         }
     }
@@ -305,15 +332,22 @@ fn height_of(lines: &[Line]) -> i32 {
 }
 
 /// Cuts the lines that make `lines` taller than `room` pixels, replacing
-/// them with a dim `… N more` row laid out on `cr`, and returns N, the
-/// number of Hints cut. A heading left with no row under it is cut too.
-fn cut(cr: &cairo::Context, lines: &mut Vec<Line>, room: i32) -> usize {
+/// them with a `… N more` row in `font` and `colour`, laid out on `cr`
+/// `row_gap` pixels below the last row kept, and returns N, the number of
+/// Hints cut. A heading left with no row under it is cut too.
+fn cut(
+    cr: &cairo::Context,
+    font: &pango::FontDescription,
+    colour: Colour,
+    row_gap: i32,
+    lines: &mut Vec<Line>,
+    room: i32,
+) -> usize {
     if height_of(lines) <= room {
         return 0;
     }
-    let font = pango::FontDescription::from_string(FONT);
     // The count's digits don't change the row's height.
-    let more_height = ROW_GAP + layout(cr, "… 0 more", &font).pixel_size().1;
+    let more_height = row_gap + layout(cr, "… 0 more", font).pixel_size().1;
     let mut kept = 0;
     let mut used = 0;
     for line in lines.iter() {
@@ -331,16 +365,16 @@ fn cut(cr: &cairo::Context, lines: &mut Vec<Line>, room: i32) -> usize {
         .filter(|line| line.keys.is_some())
         .count();
     lines.truncate(kept);
-    let label = layout(cr, &format!("… {hidden} more"), &font);
+    let label = layout(cr, &format!("… {hidden} more"), font);
     let (label_width, label_height) = label.pixel_size();
     lines.push(Line {
         label,
-        colour: MORE,
+        colour,
         keys: None,
         label_width,
         label_height,
         height: label_height,
-        gap_above: if kept == 0 { 0 } else { ROW_GAP },
+        gap_above: if kept == 0 { 0 } else { row_gap },
     });
     hidden
 }
@@ -406,13 +440,17 @@ impl ChipLayout {
 }
 
 impl Header {
-    /// The header for `breadcrumb`, measured on `cr`, or none for an empty
-    /// one.
-    fn new(cr: &cairo::Context, breadcrumb: &[Chip]) -> Option<Self> {
+    /// The header for `breadcrumb`, laid out in `font` on `cr`, or none
+    /// for an empty one.
+    fn new(
+        cr: &cairo::Context,
+        font: &pango::FontDescription,
+        breadcrumb: &[Chip],
+    ) -> Option<Self> {
         if breadcrumb.is_empty() {
             return None;
         }
-        let font = pango::FontDescription::from_string(CHIP_FONT);
+        let font = font.clone();
         let chips: Vec<_> = breadcrumb
             .iter()
             .map(|chip| ChipLayout::new(cr, &font, &chip.name, chip.active))
@@ -466,8 +504,10 @@ impl Header {
         last.fit(last.width - overflow);
     }
 
-    /// Draws the chips left to right from `x`, their tops at `y`.
-    fn draw(&self, cr: &cairo::Context, x: i32, y: i32) {
+    /// Draws the chips left to right from `x`, their tops at `y`: the
+    /// active one as a pill in `theme`'s Breadcrumb colours, the enclosing
+    /// ones and the separators as dim text.
+    fn draw(&self, cr: &cairo::Context, theme: &Theme, x: i32, y: i32) {
         let mut x = x;
         for (i, chip) in self.chips.iter().enumerate() {
             if i > 0 {
@@ -476,33 +516,33 @@ impl Header {
                     f64::from(x + CHIP_GAP),
                     f64::from(y + (self.height - separator_height) / 2),
                 );
-                CHIP_SEPARATOR_COLOUR.set_on(cr);
+                set_colour(cr, theme.dim_color);
                 pangocairo::functions::show_layout(cr, &self.separator);
                 x += self.separator_width;
             }
-            let (fill, colour) = if chip.active {
-                (CHIP_ACTIVE_FILL, CHIP_ACTIVE_TEXT)
+            let text_colour = if chip.active {
+                // A pill: the radius is clamped to half the height.
+                rounded_rectangle(
+                    cr,
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(chip.width),
+                    f64::from(self.height),
+                    f64::from(self.height),
+                );
+                set_colour(cr, theme.breadcrumb_active_bg);
+                cr.fill().expect("cairo fills on its own image");
+                theme.breadcrumb_active_fg
             } else {
-                (CHIP_DIM_FILL, CHIP_DIM_TEXT)
+                theme.dim_color
             };
-            // A pill: the radius is clamped to half the height.
-            rounded_rectangle(
-                cr,
-                f64::from(x),
-                f64::from(y),
-                f64::from(chip.width),
-                f64::from(self.height),
-                f64::from(self.height),
-            );
-            fill.set_on(cr);
-            cr.fill().expect("cairo fills on its own image");
 
             let (text_width, text_height) = chip.text.pixel_size();
             cr.move_to(
                 f64::from(x + (chip.width - text_width) / 2),
                 f64::from(y + (self.height - text_height) / 2),
             );
-            colour.set_on(cr);
+            set_colour(cr, text_colour);
             pangocairo::functions::show_layout(cr, &chip.text);
             x += chip.width;
         }
@@ -516,11 +556,14 @@ struct Keycaps {
     caps: Vec<(pango::Layout, i32)>,
     /// The caps' height in pixels.
     height: i32,
+    /// The space between two caps, in pixels.
+    gap: i32,
 }
 
 impl Keycaps {
-    /// Caps for `texts`, each laid out in the keycap font.
-    fn new(texts: Vec<pango::Layout>) -> Self {
+    /// Caps for `texts`, each laid out in the keycap font, `gap` pixels
+    /// apart.
+    fn new(texts: Vec<pango::Layout>, gap: i32) -> Self {
         let text_height = texts.iter().map(|text| text.pixel_size().1).max();
         let height = text_height.unwrap_or(0) + 2 * KEYCAP_PADDING_Y;
         let caps = texts
@@ -530,18 +573,19 @@ impl Keycaps {
                 (text, width)
             })
             .collect();
-        Self { caps, height }
+        Self { caps, height, gap }
     }
 
     /// The caps' width with the gaps between them, in pixels.
     fn width(&self) -> i32 {
         let caps: i32 = self.caps.iter().map(|(_, width)| width).sum();
-        let gaps = self.caps.len().saturating_sub(1) as i32 * KEYCAP_GAP;
+        let gaps = self.caps.len().saturating_sub(1) as i32 * self.gap;
         caps + gaps
     }
 
-    /// Draws the caps left to right from `x`, their tops at `y`.
-    fn draw(&self, cr: &cairo::Context, x: i32, y: i32) {
+    /// Draws the caps left to right from `x`, their tops at `y`, in
+    /// `theme`'s keycap colours.
+    fn draw(&self, cr: &cairo::Context, theme: &Theme, x: i32, y: i32) {
         let mut x = x;
         for (text, width) in &self.caps {
             // Half a pixel in, so the 1-pixel border lands on whole pixels.
@@ -551,11 +595,11 @@ impl Keycaps {
                 f64::from(y) + 0.5,
                 f64::from(*width - 1),
                 f64::from(self.height - 1),
-                KEYCAP_RADIUS,
+                f64::from(theme.keycap_radius),
             );
-            KEYCAP_FILL.set_on(cr);
+            set_colour(cr, theme.keycap_bg);
             cr.fill_preserve().expect("cairo fills on its own image");
-            KEYCAP_BORDER.set_on(cr);
+            set_colour(cr, theme.keycap_border);
             cr.set_line_width(1.0);
             cr.stroke().expect("cairo strokes on its own image");
 
@@ -564,9 +608,9 @@ impl Keycaps {
                 f64::from(x + (width - text_width) / 2),
                 f64::from(y + (self.height - text_height) / 2),
             );
-            KEYCAP_TEXT.set_on(cr);
+            set_colour(cr, theme.keycap_fg);
             pangocairo::functions::show_layout(cr, text);
-            x += width + KEYCAP_GAP;
+            x += width + self.gap;
         }
     }
 }
@@ -604,9 +648,15 @@ mod tests {
     use super::*;
     use crate::hint::{Chip, Hint};
 
+    /// The default theme's space between the frame's edge and its content.
+    fn inset() -> i32 {
+        let theme = Theme::default();
+        px(theme.border_width) + px(theme.padding)
+    }
+
     /// `model` rendered with no height cap.
     fn uncapped(model: &Model) -> Frame {
-        render(model, None)
+        render(model, &Theme::default(), None)
     }
 
     fn hints(n: usize) -> Vec<Hint> {
@@ -690,7 +740,7 @@ mod tests {
         // Below the top padding, the bare frame's rows reappear at the
         // bottom of the headed one, pushed down by the header.
         let row = bare.width as usize * 4;
-        let below_padding = PADDING as usize * row;
+        let below_padding = inset() as usize * row;
         assert!(
             headed.pixels.ends_with(&bare.pixels[below_padding..]),
             "the groups are drawn below the header, unchanged"
@@ -722,7 +772,7 @@ mod tests {
 
         let frame = uncapped(&one_action(&label, &["◆", "T"]));
 
-        assert_eq!(frame.width, MAX_WIDTH as u32);
+        assert_eq!(frame.width, Theme::default().max_width);
     }
 
     #[test]
@@ -757,9 +807,13 @@ mod tests {
         // nothing of the label even in the short row.
         let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).unwrap();
         let cr = cairo::Context::new(&scratch).unwrap();
-        let font = pango::FontDescription::from_string(KEYCAP_FONT);
-        let caps = Keycaps::new(keys.iter().map(|key| layout(&cr, key, &font)).collect());
-        let columns = (PADDING + caps.width() + COLUMN_GAP) as usize;
+        let theme = Theme::default();
+        let font = Fonts::new(&theme).keycap;
+        let caps = Keycaps::new(
+            keys.iter().map(|key| layout(&cr, key, &font)).collect(),
+            px(theme.keycap_gap),
+        );
+        let columns = (inset() + caps.width() + px(theme.label_gap)) as usize;
         assert_eq!(short.height, long.height);
         assert!(
             right_columns(&short, columns) == right_columns(&long, columns),
@@ -773,7 +827,11 @@ mod tests {
         let labelled = uncapped(&one_action("Shot", &keys));
         let unlabelled = uncapped(&one_action("", &keys));
 
-        assert!(labelled.width > MAX_WIDTH as u32, "{}", labelled.width);
+        assert!(
+            labelled.width > Theme::default().max_width,
+            "{}",
+            labelled.width
+        );
         assert!(
             labelled.pixels == unlabelled.pixels,
             "a label with no room beside the keycaps is not drawn over them"
@@ -806,7 +864,7 @@ mod tests {
             groups: groups(),
         });
 
-        assert_eq!(nested.width, MAX_WIDTH as u32);
+        assert_eq!(nested.width, Theme::default().max_width);
         assert!(
             nested.pixels == shortened.pixels,
             "the enclosing chips are drawn as a single …"
@@ -823,7 +881,7 @@ mod tests {
     fn hints_beyond_the_available_height_collapse_into_a_more_row() {
         let available = 300;
 
-        let frame = render(&alike_actions(40), Some(available));
+        let frame = render(&alike_actions(40), &Theme::default(), Some(available));
 
         assert!(frame.height <= available, "{}", frame.height);
         assert!(frame.hidden > 0, "40 rows do not fit in {available} pixels");
@@ -831,7 +889,7 @@ mod tests {
         // those rows draws the same pixels above its bottom padding.
         let shown = uncapped(&alike_actions(40 - frame.hidden));
         assert_eq!(shown.width, frame.width);
-        let above_padding = (shown.height as usize - PADDING as usize) * shown.width as usize * 4;
+        let above_padding = (shown.height as usize - inset() as usize) * shown.width as usize * 4;
         assert!(
             frame.pixels[..above_padding] == shown.pixels[..above_padding],
             "the first {} rows are drawn as without a cap",
@@ -860,7 +918,7 @@ mod tests {
         let uncapped = uncapped(&model);
 
         for available in (120..uncapped.height).step_by(7) {
-            let frame = render(&model, Some(available));
+            let frame = render(&model, &Theme::default(), Some(available));
 
             assert!(frame.height <= available, "{} > {available}", frame.height);
             assert!(
@@ -869,11 +927,167 @@ mod tests {
                 frame.hidden
             );
         }
-        let roomy = render(&model, Some(uncapped.height));
+        let roomy = render(&model, &Theme::default(), Some(uncapped.height));
         assert_eq!(roomy.hidden, 0);
         assert!(
             roomy.pixels == uncapped.pixels,
             "a Popup that fits is uncut"
+        );
+    }
+
+    #[test]
+    fn a_larger_font_size_gives_a_larger_frame() {
+        let model = Model {
+            breadcrumb: vec![chip("apps", false), chip("launch", true)],
+            groups: vec![group(Heading::Actions, hints(3))],
+        };
+        let small = render(&model, &Theme::default(), None);
+        let large = render(
+            &model,
+            &Theme {
+                font_size: 16.0,
+                ..Theme::default()
+            },
+            None,
+        );
+
+        assert!(
+            large.width > small.width && large.height > small.height,
+            "{}x{} vs {}x{}",
+            large.width,
+            large.height,
+            small.width,
+            small.height
+        );
+    }
+
+    #[test]
+    fn padding_surrounds_the_content_on_every_side() {
+        let model = Model {
+            breadcrumb: vec![chip("apps", false), chip("launch", true)],
+            groups: vec![group(Heading::Actions, hints(3))],
+        };
+        let theme = |padding| Theme {
+            padding,
+            ..Theme::default()
+        };
+        let snug = render(&model, &theme(12), None);
+        let roomy = render(&model, &theme(30), None);
+
+        assert_eq!(
+            (roomy.width, roomy.height),
+            (snug.width + 36, snug.height + 36)
+        );
+    }
+
+    #[test]
+    fn the_theme_sets_the_width_bounds() {
+        let theme = Theme {
+            min_width: 400,
+            max_width: 700,
+            ..Theme::default()
+        };
+        let short = render(&one_action("Copy", &["C"]), &theme, None);
+        let long = render(
+            &one_action(&"Open the terminal ".repeat(20), &["◆", "T"]),
+            &theme,
+            None,
+        );
+
+        assert_eq!((short.width, long.width), (400, 700));
+    }
+
+    #[test]
+    fn the_border_sits_outside_the_padding() {
+        let model = actions(3);
+        let theme = |border_width| Theme {
+            border_width,
+            ..Theme::default()
+        };
+        let borderless = render(&model, &theme(0), None);
+        let bordered = render(&model, &theme(5), None);
+
+        assert_eq!(
+            (bordered.width, bordered.height),
+            (borderless.width + 10, borderless.height + 10)
+        );
+    }
+
+    #[test]
+    fn the_theme_sets_the_spacing() {
+        // Two groups of two Hints, each on two keycaps.
+        let model = model(vec![
+            group(Heading::Actions, hints(2)),
+            group(Heading::Exit, hints(2)),
+        ]);
+        let base = uncapped(&model);
+        let size = |theme: Theme| {
+            let frame = render(&model, &theme, None);
+            (frame.width - base.width, frame.height - base.height)
+        };
+        let default = Theme::default();
+
+        // A row gap above each of the four rows.
+        let rows = size(Theme {
+            row_gap: default.row_gap + 5,
+            ..Theme::default()
+        });
+        // A section gap above the second group's heading.
+        let sections = size(Theme {
+            section_gap: default.section_gap + 5,
+            ..Theme::default()
+        });
+        // A label gap between each label and its keycaps.
+        let labels = size(Theme {
+            label_gap: default.label_gap + 5,
+            ..Theme::default()
+        });
+        // A keycap gap between a row's two keycaps.
+        let keycaps = size(Theme {
+            keycap_gap: default.keycap_gap + 5,
+            ..Theme::default()
+        });
+
+        assert_eq!(
+            [rows, sections, labels, keycaps],
+            [(0, 20), (0, 5), (5, 0), (5, 0)]
+        );
+    }
+
+    #[test]
+    fn the_box_is_drawn_in_the_theme_colours() {
+        let theme = Theme {
+            border_width: 4,
+            border_radius: 8,
+            border_color: Colour {
+                r: 0xff,
+                g: 0,
+                b: 0,
+                a: 0xff,
+            },
+            background: Colour {
+                r: 0,
+                g: 0,
+                b: 0xff,
+                a: 0x80,
+            },
+            ..Theme::default()
+        };
+        let frame = render(&actions(1), &theme, None);
+        // Premultiplied ARGB, little-endian: blue, green, red, alpha.
+        let pixel = |x: u32, y: u32| {
+            let at = ((y * frame.width + x) * 4) as usize;
+            <[u8; 4]>::try_from(&frame.pixels[at..at + 4]).unwrap()
+        };
+        let middle = frame.height / 2;
+
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0], "the corner is rounded off");
+        assert_eq!(pixel(0, middle), [0, 0, 0xff, 0xff], "the border");
+        assert_eq!(pixel(3, middle), [0, 0, 0xff, 0xff], "the border");
+        assert_eq!(
+            pixel(4, middle),
+            [0x80, 0, 0, 0x80],
+            "the translucent background, not blended over the border"
         );
     }
 

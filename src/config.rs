@@ -126,7 +126,8 @@ pub struct Theme {
     pub submap_color: Colour,
     /// The colour of labels that leave the Submap.
     pub exit_color: Colour,
-    /// The colour of the enclosing Breadcrumb chips and the `… N more` row.
+    /// The colour of the enclosing Breadcrumb chips, the `›` between
+    /// chips and the `… N more` row.
     pub dim_color: Colour,
     /// The text colour of the active Submap's Breadcrumb chip.
     pub breadcrumb_active_fg: Colour,
@@ -426,6 +427,72 @@ mod tests {
         );
         assert_eq!(config.theme.foreground, rgb(0xffffff));
         assert_eq!(config.theme.max_width, 480);
+    }
+
+    #[test]
+    fn every_theme_key_is_read() {
+        let config = parse(
+            "[theme]\n\
+             font_family = \"Inter, sans-serif\"\n\
+             keycap_font_family = \"JetBrains Mono\"\n\
+             font_size = 12.5\n\
+             min_width = 200\n\
+             max_width = 600\n\
+             padding = 16\n\
+             background = \"#000001\"\n\
+             border_color = \"#000002\"\n\
+             border_width = 1\n\
+             border_radius = 6\n\
+             foreground = \"#000003\"\n\
+             submap_color = \"#000004\"\n\
+             exit_color = \"#000005\"\n\
+             dim_color = \"#000006\"\n\
+             breadcrumb_active_fg = \"#000007\"\n\
+             breadcrumb_active_bg = \"#000008\"\n\
+             heading_color = \"#000009\"\n\
+             heading_size = 9\n\
+             keycap_fg = \"#00000a\"\n\
+             keycap_bg = \"#00000b\"\n\
+             keycap_border = \"#00000c\"\n\
+             keycap_radius = 2\n\
+             keycap_gap = 5\n\
+             label_gap = 30\n\
+             row_gap = 6\n\
+             section_gap = 14\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.theme,
+            Theme {
+                font_family: "Inter, sans-serif".into(),
+                keycap_font_family: "JetBrains Mono".into(),
+                font_size: 12.5,
+                min_width: 200,
+                max_width: 600,
+                padding: 16,
+                background: rgb(0x000001),
+                border_color: rgb(0x000002),
+                border_width: 1,
+                border_radius: 6,
+                foreground: rgb(0x000003),
+                submap_color: rgb(0x000004),
+                exit_color: rgb(0x000005),
+                dim_color: rgb(0x000006),
+                breadcrumb_active_fg: rgb(0x000007),
+                breadcrumb_active_bg: rgb(0x000008),
+                heading_color: rgb(0x000009),
+                heading_size: 9.0,
+                keycap_fg: rgb(0x00000a),
+                keycap_bg: rgb(0x00000b),
+                keycap_border: rgb(0x00000c),
+                keycap_radius: 2,
+                keycap_gap: 5,
+                label_gap: 30,
+                row_gap: 6,
+                section_gap: 14,
+            }
+        );
     }
 
     #[test]
