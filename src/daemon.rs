@@ -6,6 +6,7 @@ use calloop::channel::{self, Event};
 use calloop::{EventLoop, LoopHandle};
 
 use crate::backend::{self, BackendEvent, hyprland::Sockets};
+use crate::config::General;
 use crate::core::{Core, Effect};
 
 /// Where the Popup is drawn.
@@ -19,10 +20,15 @@ pub trait Surface {
 }
 
 /// Runs the daemon until the compositor's event socket closes, showing and
-/// hiding the Popup on `surface` as Submaps are entered and left. It also
-/// writes a line to `log` for every Submap change, followed by the active
-/// Submap's Binds, read from memory.
-pub fn run(sockets: Sockets, surface: &mut impl Surface, log: &mut impl Write) -> io::Result<()> {
+/// hiding the Popup on `surface` as Submaps are entered and left, as
+/// `general` asks. It also writes a line to `log` for every Submap
+/// change, followed by the active Submap's Binds, read from memory.
+pub fn run(
+    sockets: Sockets,
+    general: General,
+    surface: &mut impl Surface,
+    log: &mut impl Write,
+) -> io::Result<()> {
     let (tx, rx) = channel::channel();
     let backend = backend::hyprland::spawn(sockets, tx)?;
 
@@ -43,7 +49,7 @@ pub fn run(sockets: Sockets, surface: &mut impl Surface, log: &mut impl Write) -
     let mut state = State {
         log,
         surface,
-        core: Core::default(),
+        core: Core::new(general),
         error: None,
     };
     event_loop.run(None, &mut state, |_| {})?;
@@ -104,6 +110,7 @@ mod tests {
 
         run(
             hyprland.sockets(),
+            General::default(),
             &mut RecordedSurface::default(),
             &mut log,
         )
@@ -130,6 +137,7 @@ mod tests {
 
         run(
             hyprland.sockets(),
+            General::default(),
             &mut RecordedSurface::default(),
             &mut log,
         )
@@ -160,7 +168,13 @@ mod tests {
         );
         let mut surface = RecordedSurface::default();
 
-        run(hyprland.sockets(), &mut surface, &mut Vec::new()).expect("clean exit on close");
+        run(
+            hyprland.sockets(),
+            General::default(),
+            &mut surface,
+            &mut Vec::new(),
+        )
+        .expect("clean exit on close");
 
         let shown = |name: &str| {
             Effect::Show(Model {

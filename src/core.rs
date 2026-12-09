@@ -2,6 +2,7 @@
 //! what the Popup should do.
 
 use crate::backend::{BackendEvent, Bind};
+use crate::config::General;
 use crate::hint::{self, Group, Model};
 
 /// What the Popup should do in answer to an event.
@@ -21,9 +22,19 @@ pub struct Core {
     stack: Vec<String>,
     /// The latest effective Binds of every Submap.
     binds: Vec<Bind>,
+    /// The `[general]` settings the Popup model follows.
+    general: General,
 }
 
 impl Core {
+    /// A core in the default layer with no Binds yet, following `general`.
+    pub fn new(general: General) -> Self {
+        Self {
+            general,
+            ..Self::default()
+        }
+    }
+
     /// Takes one backend event and returns the Popup's next step, if the
     /// event changes what it should be doing.
     pub fn handle(&mut self, event: &BackendEvent) -> Option<Effect> {
@@ -49,7 +60,7 @@ impl Core {
 
     /// The grouped Hints of the active Submap.
     pub fn groups(&self) -> Vec<Group> {
-        hint::groups(&self.stack, &self.binds)
+        hint::groups(&self.stack, &self.binds, &self.general)
     }
 
     /// An empty stack is the default layer, which has no Popup.
@@ -59,7 +70,7 @@ impl Core {
 
     /// Shows the Breadcrumb and the active Submap's Hints.
     fn show(&self) -> Effect {
-        Effect::Show(hint::model(&self.stack, &self.binds))
+        Effect::Show(hint::model(&self.stack, &self.binds, &self.general))
     }
 }
 
@@ -67,6 +78,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::backend::{Bind, Kind, Modifier};
+    use crate::config::General;
     use crate::hint::{Chip, Heading, Hint};
 
     fn stack(names: &[&str]) -> BackendEvent {
@@ -225,6 +237,45 @@ mod tests {
                 chip("browser", false),
                 chip("profile", true),
             ]
+        );
+    }
+
+    #[test]
+    fn hiding_exits_leaves_out_the_exit_group() {
+        let general = General {
+            show_exits: false,
+            ..General::default()
+        };
+        let mut core = Core::new(general);
+        let binds = BackendEvent::BindsChanged(vec![
+            Bind {
+                kind: Kind::ExitsSubmap,
+                ..bind("resize", "ESCAPE", Some("Leave"))
+            },
+            bind("resize", "LEFT", Some("Left")),
+        ]);
+
+        core.handle(&binds);
+        let effect = core.handle(&stack(&["resize"]));
+
+        assert_eq!(
+            effect,
+            Some(actions("resize", &[hint("Left", &["◆", "LEFT"])]))
+        );
+    }
+
+    #[test]
+    fn exits_are_shown_by_default() {
+        let binds = BackendEvent::BindsChanged(vec![Bind {
+            kind: Kind::ExitsSubmap,
+            ..bind("resize", "ESCAPE", Some("Leave"))
+        }]);
+
+        let shown = effects(&[binds, stack(&["resize"])]);
+
+        assert!(
+            matches!(&shown[..], [Effect::Show(model)] if model.groups[0].heading == Heading::Exit),
+            "{shown:?}"
         );
     }
 

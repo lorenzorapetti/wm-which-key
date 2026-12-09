@@ -1,4 +1,5 @@
 mod backend;
+mod config;
 mod core;
 mod daemon;
 mod hint;
@@ -7,12 +8,30 @@ mod render;
 #[cfg(test)]
 mod testing;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use backend::hyprland::Sockets;
 use popup::WaylandPopup;
 
 fn main() -> ExitCode {
+    let path = match config_path(std::env::args_os().skip(1)) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("wm-which-key: {message}\nusage: wm-which-key [--config <path>]");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = match &path {
+        Some(path) => match config::load(path) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("wm-which-key: {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => config::Config::default(),
+    };
     let sockets = match Sockets::from_env() {
         Ok(sockets) => sockets,
         Err(missing) => {
@@ -30,13 +49,31 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match daemon::run(sockets, &mut popup, &mut std::io::stderr()) {
+    match daemon::run(sockets, config.general, &mut popup, &mut std::io::stderr()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wm-which-key: {e}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The `config.toml` to read: the one `--config <path>` names, else the
+/// one in the user's config directory, if it is known.
+fn config_path(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(arg) = args.next() else {
+        return Ok(config::default_path(|name| std::env::var_os(name)));
+    };
+    if arg != "--config" {
+        return Err(format!("unexpected argument {}", arg.to_string_lossy()));
+    }
+    let path = args.next().ok_or("--config needs a path")?;
+    if let Some(extra) = args.next() {
+        return Err(format!("unexpected argument {}", extra.to_string_lossy()));
+    }
+    Ok(Some(path.into()))
 }
 
 #[cfg(test)]
