@@ -1,10 +1,14 @@
 //! The user's settings: `config.toml`, read once at startup.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::backend::Modifier;
 
 /// Every setting, each with its default.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -14,6 +18,9 @@ pub struct Config {
     pub general: General,
     /// How the Popup looks.
     pub theme: Theme,
+    /// The `[submap.<name>]` tables: the user's Overrides.
+    #[serde(rename = "submap")]
+    pub overrides: Overrides,
 }
 
 /// The `[general]` table: how the daemon behaves.
@@ -190,6 +197,185 @@ impl Default for Theme {
     }
 }
 
+/// The Overrides, by Submap name and then key combination.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Overrides(BTreeMap<String, Table>);
+
+impl Overrides {
+    /// The Override of the Bind on `combo` in `submap`, if there is one.
+    pub fn get(&self, submap: &str, combo: &Combo) -> Option<&Override> {
+        self.0.get(submap)?.0.get(combo)
+    }
+
+    /// Every Override with its Submap and key combination, sorted by both.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Combo, &Override)> {
+        self.0.iter().flat_map(|(submap, overrides)| {
+            overrides
+                .0
+                .iter()
+                .map(move |(combo, over)| (submap.as_str(), combo, over))
+        })
+    }
+}
+
+/// One `[submap.<name>]` table: the Overrides of one Submap, by key
+/// combination. Two keys written differently for the same combination
+/// are an error, since one would silently replace the other; `parse`
+/// reports the first such key found, from `repeated`.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Table(BTreeMap<Combo, Override>, Option<Repeated>);
+
+/// A key that names a combination an earlier key of its table named.
+#[derive(Debug, Clone, PartialEq)]
+struct Repeated {
+    /// Where the key starts in the file, in bytes.
+    start: usize,
+    /// The key as written.
+    text: String,
+    /// The combination both keys name.
+    combo: Combo,
+}
+
+impl<'de> Deserialize<'de> for Table {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Table;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a table of Overrides by key combination")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Table, A::Error> {
+                // Errors raised here would point at the whole table, so a
+                // repeat is kept for `parse` to report at its own key.
+                let mut table = Table::default();
+                while let Some(key) = map.next_key::<toml::Spanned<Written>>()? {
+                    let start = key.span().start;
+                    let Written { text, combo } = key.into_inner();
+                    match table.0.entry(combo) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(map.next_value()?);
+                        }
+                        Entry::Occupied(entry) => {
+                            let combo = entry.key().clone();
+                            table.1.get_or_insert(Repeated { start, text, combo });
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(table)
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// A key combination as written, with its normal form.
+struct Written {
+    text: String,
+    combo: Combo,
+}
+
+impl<'de> Deserialize<'de> for Written {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let combo = Combo::parse(&text).map_err(serde::de::Error::custom)?;
+        Ok(Self { text, combo })
+    }
+}
+
+/// The user's correction to how one Bind appears as a Hint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Override {
+    /// The Hint's label, in place of the one made from the Bind.
+    pub label: Option<String>,
+    /// Whether the Hint is left out of the Popup.
+    pub hide: bool,
+}
+
+/// Each modifier as an Override's key combination names it, in keycap
+/// order.
+const MODIFIER_NAMES: [(Modifier, &str); 4] = [
+    (Modifier::Super, "SUPER"),
+    (Modifier::Shift, "SHIFT"),
+    (Modifier::Ctrl, "CTRL"),
+    (Modifier::Alt, "ALT"),
+];
+
+/// A key combination in its normal form: the modifiers as a set and the
+/// key's xkb keysym name, whatever its case. Written `SUPER+SHIFT+h`,
+/// modifiers in any order and any case.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Combo {
+    /// The modifiers in keycap order, each once.
+    modifiers: Vec<Modifier>,
+    /// The key, lower-cased.
+    key: String,
+}
+
+impl Combo {
+    /// The combination of `modifiers`, in any order, and `key`.
+    pub fn new(modifiers: impl IntoIterator<Item = Modifier>, key: &str) -> Self {
+        let mut modifiers: Vec<Modifier> = modifiers.into_iter().collect();
+        modifiers.sort();
+        modifiers.dedup();
+        Self {
+            modifiers,
+            key: key.to_lowercase(),
+        }
+    }
+
+    /// The combination written `text`, such as `SUPER+SHIFT+H`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let invalid = |why: &str| format!("invalid key combination `{text}`: {why}");
+        let (modifiers, key) = match text.rsplit_once('+') {
+            Some((modifiers, key)) => (modifiers.split('+').collect(), key),
+            None => (Vec::new(), text),
+        };
+        if key.is_empty() {
+            return Err(invalid("it has no key"));
+        }
+        let modifiers = modifiers
+            .into_iter()
+            .map(|name| {
+                MODIFIER_NAMES
+                    .iter()
+                    .find(|(_, known)| known.eq_ignore_ascii_case(name))
+                    .map(|&(modifier, _)| modifier)
+                    .ok_or_else(|| {
+                        invalid(&format!("`{name}` is not one of SUPER, SHIFT, CTRL, ALT"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(modifiers, key))
+    }
+}
+
+impl std::fmt::Display for Combo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (modifier, name) in MODIFIER_NAMES {
+            if self.modifiers.contains(&modifier) {
+                write!(f, "{name}+")?;
+            }
+        }
+        f.write_str(&self.key.to_uppercase())
+    }
+}
+
+impl<'de> Deserialize<'de> for Combo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Combo::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A colour with alpha, one byte per channel, written `#rrggbb` or
 /// `#rrggbbaa`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,12 +484,23 @@ pub fn load(path: &Path) -> Result<Config, LoadError> {
 
 /// The settings written in `text`, the contents of a `config.toml`.
 pub fn parse(text: &str) -> Result<Config, Error> {
-    toml::from_str(text).map_err(|e: toml::de::Error| Error {
-        line: e
-            .span()
-            .map(|span| text[..span.start].matches('\n').count() + 1),
+    let line = |start: usize| text[..start].matches('\n').count() + 1;
+    let config: Config = toml::from_str(text).map_err(|e: toml::de::Error| Error {
+        line: e.span().map(|span| line(span.start)),
         message: e.message().trim_end().to_owned(),
-    })
+    })?;
+    let repeated = config
+        .overrides
+        .0
+        .values()
+        .filter_map(|table| table.1.as_ref());
+    match repeated.min_by_key(|repeated| repeated.start) {
+        Some(Repeated { start, text, combo }) => Err(Error {
+            line: Some(line(*start)),
+            message: format!("`{text}` is the key combination {combo} again"),
+        }),
+        None => Ok(config),
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +700,45 @@ mod tests {
             assert_eq!(error.line, Some(3), "{colour}: {error}");
             assert!(error.message.contains(colour), "{error}");
         }
+    }
+
+    #[test]
+    fn override_key_combinations_ignore_case_and_modifier_order() {
+        let config = parse(
+            "[submap.resize]\n\
+             \"shift+super+h\" = { label = \"Grow\" }\n",
+        )
+        .unwrap();
+
+        let combo = Combo::parse("SUPER+SHIFT+H").unwrap();
+        assert_eq!(
+            config.overrides.get("resize", &combo),
+            Some(&Override {
+                label: Some("Grow".into()),
+                hide: false,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unknown_modifier_in_an_override_is_an_error_on_its_line() {
+        let error = parse("[submap.resize]\n\"HYPER+H\" = { hide = true }\n").unwrap_err();
+
+        assert_eq!(error.line, Some(2));
+        assert!(error.message.contains("HYPER"), "{error}");
+    }
+
+    #[test]
+    fn two_overrides_of_the_same_key_combination_are_an_error_on_the_second() {
+        let error = parse(
+            "[submap.resize]\n\
+             \"SUPER+SHIFT+H\" = { hide = true }\n\
+             \"shift+super+h\" = { label = \"Left\" }\n",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.line, Some(3), "{error}");
+        assert!(error.message.contains("shift+super+h"), "{error}");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! The daemon core: a pure state machine that turns backend events into
 //! what the Popup should do.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::backend::{BackendEvent, Bind};
-use crate::config::General;
+use crate::config::{Combo, General, Overrides};
 use crate::hint::{self, Group, Model};
 
 /// What the Popup should do in answer to an event.
@@ -46,6 +47,13 @@ pub struct Core {
     binds: Vec<Bind>,
     /// The `[general]` settings the Popup model follows.
     general: General,
+    /// The user's corrections to the Hints.
+    overrides: Overrides,
+    /// The Overrides already warned about for matching no Bind, by Submap
+    /// and key combination, so that each is warned about once.
+    unmatched: BTreeSet<(String, Combo)>,
+    /// Warnings not yet taken by [`Core::take_warnings`].
+    warnings: Vec<String>,
     /// Whether the Popup is shown, or scheduled to be.
     visibility: Visibility,
     /// The last tick handed out.
@@ -59,6 +67,11 @@ impl Core {
             general,
             ..Self::default()
         }
+    }
+
+    /// The same core, with `overrides` applied to its Hints.
+    pub fn with_overrides(self, overrides: Overrides) -> Self {
+        Self { overrides, ..self }
     }
 
     /// Takes one backend event and returns the Popup's next step, if the
@@ -82,7 +95,30 @@ impl Core {
             }
             BackendEvent::BindsChanged(binds) => {
                 self.binds = binds.clone();
+                self.warn_of_unmatched_overrides();
                 (self.visibility == Visibility::Shown).then(|| self.show())
+            }
+        }
+    }
+
+    /// The warnings since the last call, oldest first: one for each
+    /// Override that matches no Bind, the first time it does not.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Warns of each Override that matches none of the Binds, unless it
+    /// was warned of before.
+    fn warn_of_unmatched_overrides(&mut self) {
+        for (submap, combo, _) in self.overrides.iter() {
+            let matched = self
+                .binds
+                .iter()
+                .any(|bind| bind.submap == submap && bind.combo() == *combo);
+            if !matched && self.unmatched.insert((submap.to_owned(), combo.clone())) {
+                self.warnings.push(format!(
+                    "the Override [submap.{submap}] {combo} matches no Bind"
+                ));
             }
         }
     }
@@ -95,7 +131,7 @@ impl Core {
 
     /// The grouped Hints of the active Submap.
     pub fn groups(&self) -> Vec<Group> {
-        hint::groups(&self.stack, &self.binds, &self.general)
+        hint::groups(&self.stack, &self.binds, &self.overrides, &self.general)
     }
 
     /// Shows the Popup after the delay, or at once if there is none.
@@ -115,7 +151,12 @@ impl Core {
     /// Shows the Breadcrumb and the active Submap's Hints.
     fn show(&mut self) -> Effect {
         self.visibility = Visibility::Shown;
-        Effect::Show(hint::model(&self.stack, &self.binds, &self.general))
+        Effect::Show(hint::model(
+            &self.stack,
+            &self.binds,
+            &self.overrides,
+            &self.general,
+        ))
     }
 }
 
@@ -410,6 +451,80 @@ mod tests {
         scheduled(core.handle(&stack(&["resize"])), 300);
 
         assert_eq!(core.handle(&BackendEvent::BindsChanged(Vec::new())), None);
+    }
+
+    /// A core with no show delay following the Overrides in `toml`.
+    fn overridden(toml: &str) -> Core {
+        let overrides = crate::config::parse(toml)
+            .expect("valid Overrides")
+            .overrides;
+        immediate().with_overrides(overrides)
+    }
+
+    #[test]
+    fn an_override_relabels_the_hint_of_its_bind() {
+        let mut core = overridden("[submap.resize]\n\"super+left\" = { label = \"Shrink\" }\n");
+        core.handle(&BackendEvent::BindsChanged(vec![
+            bind("resize", "LEFT", Some("Resize Left")),
+            bind("layout", "LEFT", Some("Move Left")),
+        ]));
+
+        assert_eq!(
+            core.handle(&stack(&["resize"])),
+            Some(actions("resize", &[hint("Shrink", &["◆", "LEFT"])]))
+        );
+        assert_eq!(
+            core.handle(&stack(&["layout"])),
+            Some(actions("layout", &[hint("Move Left", &["◆", "LEFT"])]))
+        );
+    }
+
+    #[test]
+    fn an_override_hides_the_hint_of_its_bind() {
+        let mut core = overridden("[submap.resize]\n\"SUPER+X\" = { hide = true }\n");
+        core.handle(&BackendEvent::BindsChanged(vec![
+            bind("resize", "x", Some("Close")),
+            bind("resize", "LEFT", Some("Left")),
+        ]));
+
+        assert_eq!(
+            core.handle(&stack(&["resize"])),
+            Some(actions("resize", &[hint("Left", &["◆", "LEFT"])]))
+        );
+    }
+
+    #[test]
+    fn an_override_that_matches_no_bind_warns_once() {
+        let mut core = overridden(
+            "[submap.resize]\n\
+             \"SUPER+LEFT\" = { label = \"Shrink\" }\n\
+             \"SUPER+Z\" = { hide = true }\n\
+             [submap.gone]\n\
+             \"SUPER+LEFT\" = { hide = true }\n",
+        );
+        let binds = BackendEvent::BindsChanged(vec![bind("resize", "LEFT", None)]);
+
+        core.handle(&binds);
+        let first = core.take_warnings();
+        core.handle(&binds);
+
+        assert_eq!(
+            first,
+            [
+                "the Override [submap.gone] SUPER+LEFT matches no Bind",
+                "the Override [submap.resize] SUPER+Z matches no Bind",
+            ]
+        );
+        assert_eq!(core.take_warnings(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn overrides_are_not_checked_before_the_binds_arrive() {
+        let mut core = overridden("[submap.resize]\n\"SUPER+Z\" = { hide = true }\n");
+
+        core.handle(&stack(&["resize"]));
+
+        assert_eq!(core.take_warnings(), [] as [String; 0]);
     }
 
     #[test]

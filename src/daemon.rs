@@ -8,7 +8,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopHandle};
 
 use crate::backend::{self, BackendEvent, hyprland::Sockets};
-use crate::config::General;
+use crate::config::{General, Overrides};
 use crate::core::{Core, Effect, Tick};
 
 /// Where the Popup is drawn.
@@ -23,12 +23,14 @@ pub trait Surface {
 
 /// Runs the daemon until the compositor's event socket closes, showing and
 /// hiding the Popup on `surface` as Submaps are entered and left, as
-/// `general` asks: shown `delay_ms` after a Submap is entered. It also
-/// writes a line to `log` for every Submap change, followed by the active
-/// Submap's Binds, read from memory.
+/// `general` asks: shown `delay_ms` after a Submap is entered, its Hints
+/// corrected by `overrides`. It also writes a line to `log` for every
+/// Submap change, followed by the active Submap's Binds, read from memory,
+/// and a line for every warning.
 pub fn run(
     sockets: Sockets,
     general: General,
+    overrides: Overrides,
     surface: &mut impl Surface,
     log: &mut impl Write,
 ) -> io::Result<()> {
@@ -52,7 +54,7 @@ pub fn run(
     let mut state = State {
         log,
         surface,
-        core: Core::new(general),
+        core: Core::new(general).with_overrides(overrides),
         handle: event_loop.handle(),
         error: None,
     };
@@ -75,6 +77,11 @@ impl<'a, W: Write, S: Surface> State<'a, W, S> {
     fn handle(&mut self, event: BackendEvent) {
         if let Some(effect) = self.core.handle(&event) {
             self.apply(effect);
+        }
+        for warning in self.core.take_warnings() {
+            if let Err(e) = writeln!(self.log, "warning: {warning}") {
+                self.error.get_or_insert(e);
+            }
         }
         if let BackendEvent::SubmapStackChanged(stack) = event {
             self.log_stack(&stack);
@@ -143,6 +150,7 @@ mod tests {
         run(
             hyprland.sockets(),
             General::default(),
+            Overrides::default(),
             &mut RecordedSurface::default(),
             &mut log,
         )
@@ -170,6 +178,7 @@ mod tests {
         run(
             hyprland.sockets(),
             General::default(),
+            Overrides::default(),
             &mut RecordedSurface::default(),
             &mut log,
         )
@@ -203,6 +212,7 @@ mod tests {
         run(
             hyprland.sockets(),
             delayed(0),
+            Overrides::default(),
             &mut surface,
             &mut Vec::new(),
         )
@@ -226,6 +236,7 @@ mod tests {
         run(
             hyprland.sockets(),
             delayed(20),
+            Overrides::default(),
             &mut surface,
             &mut Vec::new(),
         )
@@ -246,6 +257,7 @@ mod tests {
         run(
             hyprland.sockets(),
             delayed(100),
+            Overrides::default(),
             &mut surface,
             &mut Vec::new(),
         )

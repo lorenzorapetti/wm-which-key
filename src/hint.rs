@@ -1,7 +1,7 @@
 //! The Hint model: what the Popup lists for the active Submap.
 
 use crate::backend::{Bind, Kind, Modifier};
-use crate::config::General;
+use crate::config::{General, Override, Overrides};
 
 /// The heading of a group of Hints. The order is the order the groups are
 /// listed in.
@@ -58,9 +58,9 @@ pub struct Chip {
 }
 
 /// The Popup model for `stack`: its Breadcrumb, whose last chip is the
-/// active Submap, and the active Submap's grouped Hints, as `general`
-/// asks.
-pub fn model(stack: &[String], binds: &[Bind], general: &General) -> Model {
+/// active Submap, and the active Submap's grouped Hints, corrected by
+/// `overrides`, as `general` asks.
+pub fn model(stack: &[String], binds: &[Bind], overrides: &Overrides, general: &General) -> Model {
     let breadcrumb = stack
         .iter()
         .enumerate()
@@ -71,7 +71,7 @@ pub fn model(stack: &[String], binds: &[Bind], general: &General) -> Model {
         .collect();
     Model {
         breadcrumb,
-        groups: groups(stack, binds, general),
+        groups: groups(stack, binds, overrides, general),
     }
 }
 
@@ -96,23 +96,33 @@ pub struct Hint {
 }
 
 /// The Hints of the active Submap, the last of `stack`, grouped by heading
-/// in listing order. Empty groups are left out, and so is the Exit group
-/// unless `general` shows exits. The default layer, an empty stack, has
-/// none.
-pub fn groups(stack: &[String], binds: &[Bind], general: &General) -> Vec<Group> {
+/// in listing order, each corrected by its Override in `overrides`. Empty
+/// groups are left out, and so is the Exit group unless `general` shows
+/// exits. The default layer, an empty stack, has none.
+pub fn groups(
+    stack: &[String],
+    binds: &[Bind],
+    overrides: &Overrides,
+    general: &General,
+) -> Vec<Group> {
     let Some(active) = stack.last() else {
         return Vec::new();
     };
-    let mut binds: Vec<&Bind> = binds.iter().filter(|bind| &bind.submap == active).collect();
-    binds.sort_by_cached_key(|bind| sort_key(bind));
+    let mut binds: Vec<(&Bind, Option<&Override>)> = binds
+        .iter()
+        .filter(|bind| &bind.submap == active)
+        .map(|bind| (bind, overrides.get(active, &bind.combo())))
+        .filter(|(_, over)| !over.is_some_and(|over| over.hide))
+        .collect();
+    binds.sort_by_cached_key(|(bind, _)| sort_key(bind));
     Heading::ALL
         .into_iter()
         .filter(|&heading| heading != Heading::Exit || general.show_exits)
         .filter_map(|heading| {
             let hints: Vec<Hint> = binds
                 .iter()
-                .filter(|bind| Heading::of(&bind.kind) == heading)
-                .map(|bind| hint(bind))
+                .filter(|(bind, _)| Heading::of(&bind.kind) == heading)
+                .map(|&(bind, over)| hint(bind, over))
                 .collect();
             (!hints.is_empty()).then_some(Group { heading, hints })
         })
@@ -130,9 +140,12 @@ fn sort_key(bind: &Bind) -> (bool, String, usize) {
     (named, key, bind.modifiers.len())
 }
 
-fn hint(bind: &Bind) -> Hint {
+/// The Hint for `bind`, with the label its Override gives, if any.
+fn hint(bind: &Bind, over: Option<&Override>) -> Hint {
     Hint {
-        label: label(bind),
+        label: over
+            .and_then(|over| over.label.clone())
+            .unwrap_or_else(|| label(bind)),
         keys: keycaps(bind),
     }
 }
@@ -225,13 +238,18 @@ mod tests {
 
     /// The headings and labels of the Popup for the `resize` Submap.
     fn listed(binds: &[Bind]) -> Vec<(Heading, Vec<String>)> {
-        groups(&stack("resize"), binds, &General::default())
-            .into_iter()
-            .map(|group| {
-                let labels = group.hints.into_iter().map(|hint| hint.label).collect();
-                (group.heading, labels)
-            })
-            .collect()
+        groups(
+            &stack("resize"),
+            binds,
+            &Overrides::default(),
+            &General::default(),
+        )
+        .into_iter()
+        .map(|group| {
+            let labels = group.hints.into_iter().map(|hint| hint.label).collect();
+            (group.heading, labels)
+        })
+        .collect()
     }
 
     fn group(heading: Heading, labels: &[&str]) -> (Heading, Vec<String>) {
@@ -384,6 +402,7 @@ mod tests {
         let groups = groups(
             &stack("resize"),
             &[bind(modifiers, key, "", Kind::Action)],
+            &Overrides::default(),
             &General::default(),
         );
         groups[0].hints[0].keys.clone()
@@ -436,6 +455,14 @@ mod tests {
 
     #[test]
     fn the_default_layer_lists_nothing() {
-        assert_eq!(groups(&[], &[action("L", "Grow")], &General::default()), []);
+        assert_eq!(
+            groups(
+                &[],
+                &[action("L", "Grow")],
+                &Overrides::default(),
+                &General::default()
+            ),
+            []
+        );
     }
 }

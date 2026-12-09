@@ -50,7 +50,13 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-    match daemon::run(sockets, config.general, &mut popup, &mut std::io::stderr()) {
+    match daemon::run(
+        sockets,
+        config.general,
+        config.overrides,
+        &mut popup,
+        &mut std::io::stderr(),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wm-which-key: {e}");

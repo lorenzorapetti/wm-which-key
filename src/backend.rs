@@ -3,6 +3,8 @@
 
 pub mod hyprland;
 
+use crate::config::Combo;
+
 /// What a backend reports. Each event carries the full current state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
@@ -29,6 +31,14 @@ pub struct Bind {
     pub action: String,
     /// What the Bind does to the Submap stack.
     pub kind: Kind,
+}
+
+impl Bind {
+    /// The Bind's key combination in the normal form Overrides are
+    /// written in.
+    pub fn combo(&self) -> Combo {
+        Combo::new(self.modifiers.iter().copied(), &self.key)
+    }
 }
 
 /// What a Bind does to the Submap stack, which decides its Hint's group.
