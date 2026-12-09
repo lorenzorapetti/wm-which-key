@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use calloop::channel::Sender;
 use serde::Deserialize;
@@ -79,6 +80,9 @@ struct Keybinds {
 /// since Umbriel reads one request per connection.
 fn keybinds(socket: &Path) -> io::Result<Keybinds> {
     let mut stream = UnixStream::connect(socket)?;
+    // An Umbriel that never replies must not stall the event stream the
+    // fetch runs between.
+    stream.set_read_timeout(Some(FETCH_TIMEOUT))?;
     stream.write_all(CONFIG_GET_KEYBINDS)?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
@@ -100,25 +104,46 @@ fn keybinds(socket: &Path) -> io::Result<Keybinds> {
     })
 }
 
-/// What the backend last made of the `[keybinds]` table, so that each
-/// fetch reports only what changed.
-#[derive(Default)]
-struct Known {
+/// How long a fetch of the Binds waits for Umbriel's reply.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Fetches the Binds from Umbriel's socket and sends them to the main
+/// loop, remembering what it last made of them so that each fetch reports
+/// only what changed.
+struct BindsFetcher {
+    socket: PathBuf,
+    tx: Sender<BackendEvent>,
     /// The Binds last sent, None before any.
-    binds: Option<Vec<Bind>>,
+    sent: Option<Vec<Bind>>,
     /// The key combinations last warned of as having an unknown modifier.
     unreadable: Vec<String>,
     /// What the last fetch failed with, None when it succeeded.
     error: Option<String>,
 }
 
-impl Known {
-    /// Fetches the Binds from `socket` and sends them on `tx` when they
-    /// differ from those last sent. A failure or a Bind left out is
-    /// logged once, not again on each fetch that repeats it. False once
-    /// the main loop has gone.
-    fn refresh(&mut self, socket: &Path, tx: &Sender<BackendEvent>) -> bool {
-        let Keybinds { binds, unreadable } = match keybinds(socket) {
+impl BindsFetcher {
+    fn new(socket: PathBuf, tx: Sender<BackendEvent>) -> Self {
+        Self {
+            socket,
+            tx,
+            sent: None,
+            unreadable: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// Sends `event` to the main loop. False once it has gone.
+    fn send(&self, event: BackendEvent) -> bool {
+        self.tx.send(event).is_ok()
+    }
+
+    /// Fetches the Binds and sends them when they differ from those last
+    /// sent. Since this runs on every Submap entered, unlike Hyprland's
+    /// fetch on a reload, a failure or a Bind left out is logged once, not
+    /// again on each fetch that repeats it. False once the main loop has
+    /// gone.
+    fn refresh(&mut self) -> bool {
+        let Keybinds { binds, unreadable } = match keybinds(&self.socket) {
             Ok(keybinds) => keybinds,
             Err(e) => {
                 let e = e.to_string();
@@ -139,12 +164,11 @@ impl Known {
             }
             self.unreadable = unreadable;
         }
-        if self.binds.as_ref() == Some(&binds) {
+        if self.sent.as_ref() == Some(&binds) {
             return true;
         }
-        self.binds = Some(binds.clone());
-        // A send fails only once the main loop has gone.
-        tx.send(BackendEvent::BindsChanged(binds)).is_ok()
+        self.sent = Some(binds.clone());
+        self.send(BackendEvent::BindsChanged(binds))
     }
 }
 
@@ -275,24 +299,19 @@ pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle
         .name("umbriel-backend".into())
         .spawn(move || {
             // Binds go first, so that the first Submap already has them.
-            let mut known = Known::default();
-            if known.refresh(&socket, &tx) {
-                forward_changes(stream, &socket, &mut known, &tx)
+            let mut fetcher = BindsFetcher::new(socket, tx);
+            if fetcher.refresh() {
+                forward_changes(stream, &mut fetcher)
             }
         })
 }
 
 /// Reads Umbriel's event stream from `stream` and sends each new Submap
-/// stack on `tx`, until the stream ends or the main loop has gone. On
-/// each Submap entered the Binds are fetched again from `socket` after
-/// the stack is sent, so that the Popup first shows the Binds `known`
-/// already has and is redrawn only if they changed.
-fn forward_changes(
-    stream: UnixStream,
-    socket: &Path,
-    known: &mut Known,
-    tx: &Sender<BackendEvent>,
-) {
+/// stack through `fetcher`, until the stream ends or the main loop has
+/// gone. On each Submap entered the Binds are fetched again after the
+/// stack is sent, so that the Popup first shows the Binds it already has
+/// and is redrawn only if they changed.
+fn forward_changes(stream: UnixStream, fetcher: &mut BindsFetcher) {
     // None until Umbriel sends its current state, which is always sent on.
     let mut stack: Option<Vec<String>> = None;
     let mut lines = BufReader::new(stream);
@@ -315,13 +334,14 @@ fn forward_changes(
         if stack.as_ref() == Some(&next) {
             continue;
         }
+        // A Submap is entered when the stack grows; leaving one shrinks it.
+        let entered = next.len() > stack.as_ref().map_or(0, Vec::len);
         stack = Some(next.clone());
-        let entered = !next.is_empty();
         // A send fails only once the main loop has gone, so stop with it.
-        if tx.send(BackendEvent::SubmapStackChanged(next)).is_err() {
+        if !fetcher.send(BackendEvent::SubmapStackChanged(next)) {
             return;
         }
-        if entered && !known.refresh(socket, tx) {
+        if entered && !fetcher.refresh() {
             return;
         }
     }
@@ -743,18 +763,19 @@ mod tests {
                 r#"{"event":"submap","data":null}"#,
                 r#"{"event":"submap","data":"launch"}"#,
                 r#"{"event":"submap","data":"web"}"#,
+                r#"{"event":"submap","data":"launch"}"#,
             ],
         );
 
         events_from(&umbriel);
 
-        // Once at startup, then once for each Submap entered.
+        // Once at startup, then once for each Submap entered, not left.
         assert_eq!(umbriel.times_asked(CONFIG_GET_KEYBINDS), 4);
     }
 
     /// The Binds event for a reply holding only `Mod+Q` = `action`.
-    fn binds_of(action: &str) -> BackendEvent {
-        BackendEvent::BindsChanged(vec![self::action(&[Modifier::Super], "Q", action)])
+    fn binds_of(text: &str) -> BackendEvent {
+        BackendEvent::BindsChanged(vec![action(&[Modifier::Super], "Q", text)])
     }
 
     #[test]

@@ -218,7 +218,6 @@ impl FakeUmbriel {
                 .map(|reply| reply.bytes().chain(*b"\n").collect())
                 .collect(),
         );
-        let keybinds_asked = Arc::new(Mutex::new(0));
         let requests = RequestLog::default();
         let log = Arc::clone(&requests);
         thread::spawn(move || {
@@ -226,21 +225,21 @@ impl FakeUmbriel {
                 let Ok(stream) = stream else { return };
                 let (events, keybinds, log) =
                     (events.clone(), Arc::clone(&keybinds), Arc::clone(&log));
-                let keybinds_asked = Arc::clone(&keybinds_asked);
                 thread::spawn(move || {
                     let mut request = String::new();
                     let _ = BufReader::new(&stream).read_line(&mut request);
+                    let mut received = log.lock().unwrap();
                     let reply = if request.as_bytes() == umbriel::SUBSCRIBE {
                         events
                     } else if request.as_bytes() == umbriel::CONFIG_GET_KEYBINDS {
-                        let mut asked = keybinds_asked.lock().unwrap();
-                        let reply = keybinds.get(*asked).or(keybinds.last()).unwrap().clone();
-                        *asked += 1;
-                        reply
+                        let asked_before = received.iter().filter(|r| **r == request).count();
+                        let reply = keybinds.get(asked_before).or(keybinds.last());
+                        reply.unwrap().clone()
                     } else {
                         b"{\"err\":\"unknown command\"}\n".to_vec()
                     };
-                    log.lock().unwrap().push(request);
+                    received.push(request);
+                    drop(received);
                     // The client may already be gone; that is its business.
                     let _ = (&stream).write_all(&reply);
                 });
