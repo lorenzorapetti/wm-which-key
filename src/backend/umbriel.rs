@@ -321,9 +321,12 @@ pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle
 
 /// Reads Umbriel's event stream from `stream` and sends each new Submap
 /// stack and focused output through `fetcher`, until the stream ends or
-/// the main loop has gone. On each Submap entered the Binds are fetched again after the
-/// stack is sent, so that the Popup first shows the Binds it already has
-/// and is redrawn only if they changed.
+/// the main loop has gone.
+///
+/// Umbriel reports the Submap before the outputs in its current state,
+/// whatever order the subscription names them in. So unlike Hyprland, a
+/// daemon started inside a Submap with a 0 ms delay shows its first Popup
+/// where the compositor puts it; any other delay outlasts the gap.
 fn forward_changes(stream: UnixStream, fetcher: &mut BindsFetcher) {
     // None until Umbriel sends its current state, which is always sent on.
     let mut stack: Option<Vec<String>> = None;
@@ -341,41 +344,58 @@ fn forward_changes(stream: UnixStream, fetcher: &mut BindsFetcher) {
                 return;
             }
         }
-        // Replies and the other families are not events the backend reads.
-        let top = match serde_json::from_slice(&bytes) {
-            Ok(Message::Submap(top)) => top,
-            Ok(Message::Outputs(outputs)) => {
-                // Most snapshots change something other than focus; with
-                // no output focused, the Popup stays where it was.
-                let Some(output) = outputs.into_iter().find(|output| output.focused) else {
-                    continue;
-                };
-                if focused.as_ref() == Some(&output.name) {
-                    continue;
-                }
-                focused = Some(output.name.clone());
-                if !fetcher.send(BackendEvent::FocusedOutputChanged(output.name)) {
-                    return;
-                }
-                continue;
-            }
-            Err(_) => continue,
-        };
-        let next = rebuild(stack.as_deref().unwrap_or_default(), top);
-        if stack.as_ref() == Some(&next) {
+        // Replies and the families the backend does not read are skipped.
+        let Ok(message) = serde_json::from_slice(&bytes) else {
             continue;
-        }
-        // A Submap is entered when the stack grows; leaving one shrinks it.
-        let entered = next.len() > stack.as_ref().map_or(0, Vec::len);
-        stack = Some(next.clone());
+        };
+        let sent = match message {
+            Message::Submap(top) => follow_submap(&mut stack, top, fetcher),
+            Message::Outputs(outputs) => follow_focus(&mut focused, outputs, fetcher),
+        };
         // A send fails only once the main loop has gone, so stop with it.
-        if !fetcher.send(BackendEvent::SubmapStackChanged(next)) {
-            return;
-        }
-        if entered && !fetcher.refresh() {
+        if !sent {
             return;
         }
     }
+}
+
+/// Sends the Submap stack `stack` becomes once Umbriel reports `top`,
+/// unless it is unchanged. On each Submap entered the Binds are fetched
+/// again after the stack is sent, so that the Popup first shows the Binds
+/// it already has and is redrawn only if they changed. False once the
+/// main loop has gone.
+fn follow_submap(
+    stack: &mut Option<Vec<String>>,
+    top: Option<String>,
+    fetcher: &mut BindsFetcher,
+) -> bool {
+    let next = rebuild(stack.as_deref().unwrap_or_default(), top);
+    if stack.as_ref() == Some(&next) {
+        return true;
+    }
+    // A Submap is entered when the stack grows; leaving one shrinks it.
+    let entered = next.len() > stack.as_ref().map_or(0, Vec::len);
+    *stack = Some(next.clone());
+    fetcher.send(BackendEvent::SubmapStackChanged(next)) && (!entered || fetcher.refresh())
+}
+
+/// Sends the output focused in the snapshot `outputs` when it differs
+/// from `focused`, the one last sent. Most snapshots change something
+/// other than focus; with no output focused, the Popup stays where it
+/// was. False once the main loop has gone.
+fn follow_focus(
+    focused: &mut Option<String>,
+    outputs: Vec<Output>,
+    fetcher: &BindsFetcher,
+) -> bool {
+    let Some(output) = outputs.into_iter().find(|output| output.focused) else {
+        return true;
+    };
+    if focused.as_ref() == Some(&output.name) {
+        return true;
+    }
+    *focused = Some(output.name.clone());
+    fetcher.send(BackendEvent::FocusedOutputChanged(output.name))
 }
 
 /// The Submap stack after Umbriel reports `top` as its new top, given the
@@ -601,6 +621,17 @@ mod tests {
             events_from(&umbriel),
             [focused("HEADLESS-1"), focused("DP-7")]
         );
+    }
+
+    #[test]
+    fn a_snapshot_with_no_output_focused_sends_nothing() {
+        let umbriel = FakeUmbriel::start(&[
+            r#"{"event":"outputs","data":[{"name":"DP-1","focused":true}]}"#,
+            r#"{"event":"outputs","data":[{"name":"DP-1","focused":false}]}"#,
+            r#"{"event":"outputs","data":[{"name":"DP-1","focused":true}]}"#,
+        ]);
+
+        assert_eq!(events_from(&umbriel), [focused("DP-1")]);
     }
 
     #[test]
