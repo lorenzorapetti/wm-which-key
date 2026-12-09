@@ -30,11 +30,11 @@ pub fn socket_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 
 /// The subscription the backend asks for. Umbriel answers it with the
 /// current state of each family, then a full snapshot on every change.
-const SUBSCRIBE: &[u8] = b"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n";
+pub(crate) const SUBSCRIBE: &[u8] = b"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n";
 
 /// The request for the effective `[keybinds]` table, as Umbriel merges it
 /// from the config file, its includes and runtime overrides.
-const CONFIG_GET_KEYBINDS: &[u8] = b"{\"cmd\":\"config-get\",\"args\":[\"keybinds\"]}\n";
+pub(crate) const CONFIG_GET_KEYBINDS: &[u8] = b"{\"cmd\":\"config-get\",\"args\":[\"keybinds\"]}\n";
 
 /// Umbriel's reply to a request.
 #[derive(Deserialize)]
@@ -67,35 +67,40 @@ enum WrittenBind {
 }
 
 /// Every Bind of the effective `[keybinds]` table, asked on a connection
-/// of its own, since Umbriel reads one request per connection.
-fn keybinds(socket: &Path) -> Result<Vec<Bind>, String> {
-    let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
-    stream
-        .write_all(CONFIG_GET_KEYBINDS)
-        .map_err(|e| e.to_string())?;
+/// of its own, since Umbriel reads one request per connection. A Bind
+/// whose key combination names a modifier Umbriel does not have is left
+/// out, with one warning naming every such Bind.
+fn keybinds(socket: &Path) -> io::Result<Vec<Bind>> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.write_all(CONFIG_GET_KEYBINDS)?;
     let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    let reply: Reply<ConfigValue<BTreeMap<String, WrittenBind>>> =
-        serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    match reply {
-        Reply::Ok(table) => Ok(effective_binds(
-            table
-                .value
-                .into_iter()
-                .filter_map(|(key, written)| bind(&key, written))
-                .collect(),
-        )),
-        Reply::Err(e) => Err(e),
+    BufReader::new(stream).read_line(&mut line)?;
+    let table = match serde_json::from_str(&line)? {
+        Reply::<ConfigValue<BTreeMap<String, WrittenBind>>>::Ok(table) => table.value,
+        Reply::Err(e) => return Err(io::Error::other(e)),
+    };
+    let mut binds = Vec::new();
+    let mut unreadable = Vec::new();
+    for (key, written) in table {
+        match bind(&key, written) {
+            Some(bind) => binds.push(bind),
+            None => unreadable.push(key),
+        }
     }
+    if !unreadable.is_empty() {
+        eprintln!(
+            "wm-which-key: left out Umbriel Binds with an unknown modifier: {}",
+            unreadable.join(", ")
+        );
+    }
+    Ok(effective_binds(binds))
 }
 
-/// The Bind written `key` = `written`, where `key` is a chord such as
-/// `Mod+H`, prefixed `submap[name],` for a Bind inside a Submap. None
-/// when the chord names a modifier Umbriel does not have.
+/// The Bind written `key` = `written`, where `key` is a key combination
+/// such as `Mod+H`, prefixed `submap[name],` for a Bind inside a Submap.
+/// None when the combination names a modifier Umbriel does not have.
 fn bind(key: &str, written: WrittenBind) -> Option<Bind> {
-    let (action, then) = match written {
+    let (action, submap_after) = match written {
         WrittenBind::Action(action) => (action, None),
         WrittenBind::Table {
             action,
@@ -103,11 +108,11 @@ fn bind(key: &str, written: WrittenBind) -> Option<Bind> {
             submap,
         } => (action.or(release).unwrap_or_default(), submap),
     };
-    let (submap, chord) = key
+    let (submap, combo) = key
         .strip_prefix("submap[")
         .and_then(|rest| rest.split_once("],"))
         .unwrap_or(("", key));
-    let mut parts: Vec<&str> = chord.split('+').collect();
+    let mut parts: Vec<&str> = combo.split('+').collect();
     let key = parts.pop()?;
     let mut modifiers = parts
         .into_iter()
@@ -118,14 +123,14 @@ fn bind(key: &str, written: WrittenBind) -> Option<Bind> {
     Some(Bind {
         submap: submap.to_owned(),
         modifiers,
-        // A modifier bound alone; `Mod` is Super as it is in a chord.
+        // A modifier bound alone; `Mod` is Super as it is in a combination.
         key: if key.eq_ignore_ascii_case("mod") {
             "Super".to_owned()
         } else {
             key.to_owned()
         },
         description: None,
-        kind: kind(&action, then.as_deref()),
+        kind: kind(&action, submap_after.as_deref()),
         action,
     })
 }
@@ -167,15 +172,16 @@ fn effective_binds(binds: Vec<Bind>) -> Vec<Bind> {
     binds.into_iter().chain(folded).collect()
 }
 
-/// What a Bind running `action`, then the Submap transition `then`,
-/// does to the Submap stack. `submap reset` leaves the Submap, `submap
-/// <name>` and a `then` other than `reset` enter `<name>`. A `then` of
-/// `reset` makes a one-shot command, an Action.
-fn kind(action: &str, then: Option<&str>) -> Kind {
+/// What a Bind running `action`, then the Submap transition
+/// `submap_after`, does to the Submap stack. `submap reset` leaves the
+/// Submap; `submap <name>`, or a `submap_after` other than `reset`,
+/// enters `<name>`. A `submap_after` of `reset` makes a one-shot command,
+/// an Action.
+fn kind(action: &str, submap_after: Option<&str>) -> Kind {
     match action.strip_prefix("submap ").map(str::trim) {
         Some("reset") => Kind::ExitsSubmap,
         Some(submap) => Kind::EntersSubmap(submap.to_owned()),
-        None => match then {
+        None => match submap_after {
             Some(submap) if submap != "reset" => Kind::EntersSubmap(submap.to_owned()),
             _ => Kind::Action,
         },
@@ -223,7 +229,7 @@ pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle
                         return;
                     }
                 }
-                Err(e) => eprintln!("wm-which-key: could not fetch the Umbriel keybinds: {e}"),
+                Err(e) => eprintln!("wm-which-key: could not fetch the Umbriel Binds: {e}"),
             }
             forward_changes(stream, &tx)
         })
@@ -294,7 +300,6 @@ mod tests {
     use calloop::channel::{self, Event};
 
     use super::*;
-    use crate::backend::{Bind, Kind, Modifier};
     use crate::testing::FakeUmbriel;
 
     /// What the main loop has received from the backend so far.
@@ -417,7 +422,7 @@ mod tests {
         assert!(
             umbriel
                 .received()
-                .contains(&"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n".to_owned()),
+                .contains(&String::from_utf8(SUBSCRIBE.to_vec()).unwrap()),
             "{:?}",
             umbriel.received()
         );

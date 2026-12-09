@@ -17,6 +17,7 @@ use calloop::LoopHandle;
 use tempfile::TempDir;
 
 use crate::backend::hyprland::Sockets;
+use crate::backend::umbriel;
 use crate::core::Effect;
 use crate::daemon::Surface;
 
@@ -214,9 +215,9 @@ impl FakeUmbriel {
                 thread::spawn(move || {
                     let mut request = String::new();
                     let _ = BufReader::new(&stream).read_line(&mut request);
-                    let reply = if request.starts_with(r#"{"cmd":"subscribe""#) {
+                    let reply = if request.as_bytes() == umbriel::SUBSCRIBE {
                         events
-                    } else if request == "{\"cmd\":\"config-get\",\"args\":[\"keybinds\"]}\n" {
+                    } else if request.as_bytes() == umbriel::CONFIG_GET_KEYBINDS {
                         keybinds
                     } else {
                         b"{\"err\":\"unknown command\"}\n".to_vec()
