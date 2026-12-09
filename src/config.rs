@@ -312,8 +312,8 @@ struct WrittenOverride {
     label: Option<String>,
     hide: bool,
     kind: Option<WrittenKind>,
-    /// The Submap the Bind enters. Only its presence matters: the Hint
-    /// moves to the Submaps group.
+    /// The Submap the Bind enters, which moves its Hint to the Submaps
+    /// group.
     enters: Option<String>,
 }
 
@@ -335,7 +335,7 @@ impl TryFrom<WrittenOverride> for Override {
             }
             (Some(WrittenKind::Exit), None) => Some(Kind::ExitsSubmap),
             (Some(WrittenKind::Action), None) => Some(Kind::Action),
-            (None, Some(_)) => Some(Kind::EntersSubmap),
+            (None, Some(submap)) => Some(Kind::EntersSubmap(submap)),
             (None, None) => None,
         };
         Ok(Self {
@@ -783,7 +783,7 @@ mod tests {
         };
         assert_eq!(kind("SUPER+Q"), Some(Kind::ExitsSubmap));
         assert_eq!(kind("SUPER+A"), Some(Kind::Action));
-        assert_eq!(kind("SUPER+M"), Some(Kind::EntersSubmap));
+        assert_eq!(kind("SUPER+M"), Some(Kind::EntersSubmap("move".into())));
         assert_eq!(kind("SUPER+L"), None);
     }
 

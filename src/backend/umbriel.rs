@@ -1,5 +1,6 @@
 //! The Umbriel backend: newline-delimited JSON on Umbriel's IPC socket.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -9,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use calloop::channel::Sender;
 use serde::Deserialize;
 
-use super::BackendEvent;
+use super::{BackendEvent, Bind, Kind, Modifier};
 
 /// Where Umbriel's IPC socket is, from the environment as read by `var`:
 /// `$UMBRIEL_SOCKET`, else `$XDG_RUNTIME_DIR/umbriel-$WAYLAND_DISPLAY.sock`.
@@ -31,6 +32,168 @@ pub fn socket_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// current state of each family, then a full snapshot on every change.
 const SUBSCRIBE: &[u8] = b"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n";
 
+/// The request for the effective `[keybinds]` table, as Umbriel merges it
+/// from the config file, its includes and runtime overrides.
+const CONFIG_GET_KEYBINDS: &[u8] = b"{\"cmd\":\"config-get\",\"args\":[\"keybinds\"]}\n";
+
+/// Umbriel's reply to a request.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reply<T> {
+    Ok(T),
+    Err(String),
+}
+
+/// The value `config-get` replies with, keeping only what the backend
+/// reads.
+#[derive(Deserialize)]
+struct ConfigValue<T> {
+    value: T,
+}
+
+/// One entry of the `[keybinds]` table: the action text, or a table
+/// holding it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WrittenBind {
+    Action(String),
+    Table {
+        action: Option<String>,
+        /// The action run on release; a table may have only this one.
+        release: Option<String>,
+        /// The Submap transition applied after the action.
+        submap: Option<String>,
+    },
+}
+
+/// Every Bind of the effective `[keybinds]` table, asked on a connection
+/// of its own, since Umbriel reads one request per connection.
+fn keybinds(socket: &Path) -> Result<Vec<Bind>, String> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
+    stream
+        .write_all(CONFIG_GET_KEYBINDS)
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let reply: Reply<ConfigValue<BTreeMap<String, WrittenBind>>> =
+        serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    match reply {
+        Reply::Ok(table) => Ok(effective_binds(
+            table
+                .value
+                .into_iter()
+                .filter_map(|(key, written)| bind(&key, written))
+                .collect(),
+        )),
+        Reply::Err(e) => Err(e),
+    }
+}
+
+/// The Bind written `key` = `written`, where `key` is a chord such as
+/// `Mod+H`, prefixed `submap[name],` for a Bind inside a Submap. None
+/// when the chord names a modifier Umbriel does not have.
+fn bind(key: &str, written: WrittenBind) -> Option<Bind> {
+    let (action, then) = match written {
+        WrittenBind::Action(action) => (action, None),
+        WrittenBind::Table {
+            action,
+            release,
+            submap,
+        } => (action.or(release).unwrap_or_default(), submap),
+    };
+    let (submap, chord) = key
+        .strip_prefix("submap[")
+        .and_then(|rest| rest.split_once("],"))
+        .unwrap_or(("", key));
+    let mut parts: Vec<&str> = chord.split('+').collect();
+    let key = parts.pop()?;
+    let mut modifiers = parts
+        .into_iter()
+        .map(modifier)
+        .collect::<Option<Vec<_>>>()?;
+    modifiers.sort();
+    modifiers.dedup();
+    Some(Bind {
+        submap: submap.to_owned(),
+        modifiers,
+        // A modifier bound alone; `Mod` is Super as it is in a chord.
+        key: if key.eq_ignore_ascii_case("mod") {
+            "Super".to_owned()
+        } else {
+            key.to_owned()
+        },
+        description: None,
+        kind: kind(&action, then.as_deref()),
+        action,
+    })
+}
+
+/// Folds the default layer's exits into every Submap, as Umbriel matches
+/// them anywhere as emergency exits. The Submaps are those the Binds live
+/// in or enter. A Submap's own Bind on the same keys wins, so it gets no
+/// copy there.
+fn effective_binds(binds: Vec<Bind>) -> Vec<Bind> {
+    let mut submaps: Vec<&str> = Vec::new();
+    for bind in &binds {
+        let entered = match &bind.kind {
+            Kind::EntersSubmap(submap) => Some(submap.as_str()),
+            _ => None,
+        };
+        for submap in [Some(bind.submap.as_str()), entered].into_iter().flatten() {
+            if !submap.is_empty() && !submaps.contains(&submap) {
+                submaps.push(submap);
+            }
+        }
+    }
+    let folded: Vec<Bind> = binds
+        .iter()
+        .filter(|bind| bind.submap.is_empty() && bind.kind == Kind::ExitsSubmap)
+        .flat_map(|exit| {
+            submaps
+                .iter()
+                .filter(|&&submap| {
+                    !binds
+                        .iter()
+                        .any(|bind| bind.submap == submap && bind.combo() == exit.combo())
+                })
+                .map(|&submap| Bind {
+                    submap: submap.to_owned(),
+                    ..exit.clone()
+                })
+        })
+        .collect();
+    binds.into_iter().chain(folded).collect()
+}
+
+/// What a Bind running `action`, then the Submap transition `then`,
+/// does to the Submap stack. `submap reset` leaves the Submap, `submap
+/// <name>` and a `then` other than `reset` enter `<name>`. A `then` of
+/// `reset` makes a one-shot command, an Action.
+fn kind(action: &str, then: Option<&str>) -> Kind {
+    match action.strip_prefix("submap ").map(str::trim) {
+        Some("reset") => Kind::ExitsSubmap,
+        Some(submap) => Kind::EntersSubmap(submap.to_owned()),
+        None => match then {
+            Some(submap) if submap != "reset" => Kind::EntersSubmap(submap.to_owned()),
+            _ => Kind::Action,
+        },
+    }
+}
+
+/// The modifier Umbriel names `name`, whatever its case. `Mod` is taken
+/// as Super, its default in a native session.
+fn modifier(name: &str) -> Option<Modifier> {
+    match name.to_ascii_lowercase().as_str() {
+        "mod" | "super" | "logo" | "win" => Some(Modifier::Super),
+        "shift" => Some(Modifier::Shift),
+        "ctrl" | "control" => Some(Modifier::Ctrl),
+        "alt" => Some(Modifier::Alt),
+        _ => None,
+    }
+}
+
 /// One line of Umbriel's event stream, keeping only what the backend
 /// reads.
 #[derive(Deserialize)]
@@ -45,11 +208,25 @@ enum Message {
 /// it, first its current state, and ends when the socket closes, which
 /// drops `tx` and closes the channel.
 pub fn spawn(socket: PathBuf, tx: Sender<BackendEvent>) -> io::Result<JoinHandle<()>> {
-    let mut stream = UnixStream::connect(socket)?;
+    // Subscribe before asking for the Binds, so that no change made in
+    // between is lost.
+    let mut stream = UnixStream::connect(&socket)?;
     stream.write_all(SUBSCRIBE)?;
     thread::Builder::new()
         .name("umbriel-backend".into())
-        .spawn(move || forward_changes(stream, &tx))
+        .spawn(move || {
+            // Binds go first, so that the first Submap already has them.
+            match keybinds(&socket) {
+                Ok(binds) => {
+                    // A send fails only once the main loop has gone.
+                    if tx.send(BackendEvent::BindsChanged(binds)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => eprintln!("wm-which-key: could not fetch the Umbriel keybinds: {e}"),
+            }
+            forward_changes(stream, &tx)
+        })
 }
 
 /// Reads Umbriel's event stream from `stream` and sends each new Submap
@@ -117,6 +294,7 @@ mod tests {
     use calloop::channel::{self, Event};
 
     use super::*;
+    use crate::backend::{Bind, Kind, Modifier};
     use crate::testing::FakeUmbriel;
 
     /// What the main loop has received from the backend so far.
@@ -236,9 +414,12 @@ mod tests {
 
         events_from(&umbriel);
 
-        assert_eq!(
-            umbriel.received().as_deref(),
-            Some("{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n")
+        assert!(
+            umbriel
+                .received()
+                .contains(&"{\"cmd\":\"subscribe\",\"events\":[\"submap\"]}\n".to_owned()),
+            "{:?}",
+            umbriel.received()
         );
     }
 
@@ -295,6 +476,198 @@ mod tests {
         ]);
 
         assert_eq!(events_from(&umbriel), [stack(&[]), stack(&["resize"])]);
+    }
+
+    /// A Bind of the default layer with no kind of its own.
+    fn action(modifiers: &[Modifier], key: &str, action: &str) -> Bind {
+        Bind {
+            submap: String::new(),
+            modifiers: modifiers.to_vec(),
+            key: key.into(),
+            description: None,
+            action: action.into(),
+            kind: Kind::Action,
+        }
+    }
+
+    /// The Binds the backend sends for the `config-get keybinds` reply
+    /// `reply`.
+    fn binds_from(reply: &str) -> Vec<BackendEvent> {
+        let umbriel =
+            FakeUmbriel::start_with_keybinds(reply, &[r#"{"event":"submap","data":null}"#]);
+        events_from(&umbriel)
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::BindsChanged(_)))
+            .collect()
+    }
+
+    #[test]
+    fn keybinds_become_binds_with_their_modifiers_key_and_action() {
+        let reply = concat!(
+            r#"{"ok":{"override":false,"value":{"#,
+            r#""Mod+Shift+Return":{"action":"spawn kitty","repeat":false},"#,
+            r#""Ctrl+Alt+Super+Q":"window-close"}}}"#,
+        );
+
+        assert_eq!(
+            binds_from(reply),
+            [BackendEvent::BindsChanged(vec![
+                action(
+                    &[Modifier::Super, Modifier::Ctrl, Modifier::Alt],
+                    "Q",
+                    "window-close"
+                ),
+                action(&[Modifier::Super, Modifier::Shift], "Return", "spawn kitty"),
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_submap_prefix_puts_the_bind_in_that_submap() {
+        let reply =
+            r#"{"ok":{"override":false,"value":{"submap[resize],Shift+L":"window-close"}}}"#;
+
+        assert_eq!(
+            binds_from(reply),
+            [BackendEvent::BindsChanged(vec![Bind {
+                submap: "resize".into(),
+                ..action(&[Modifier::Shift], "L", "window-close")
+            }])]
+        );
+    }
+
+    /// The Binds of the one BindsChanged the backend sends for `reply`.
+    fn only_binds(reply: &str) -> Vec<Bind> {
+        match binds_from(reply).as_slice() {
+            [BackendEvent::BindsChanged(binds)] => binds.clone(),
+            events => panic!("expected one BindsChanged, got {events:?}"),
+        }
+    }
+
+    /// The kind of each Bind the backend sends for `reply`, by key.
+    fn kinds_from(reply: &str) -> Vec<(String, Kind)> {
+        only_binds(reply)
+            .into_iter()
+            .map(|bind| (bind.key, bind.kind))
+            .collect()
+    }
+
+    #[test]
+    fn the_action_text_and_submap_field_decide_the_kind() {
+        let reply = concat!(
+            r#"{"ok":{"override":false,"value":{"#,
+            r#""submap[resize],A":"submap reset","#,
+            r#""submap[resize],B":"submap move","#,
+            r#""submap[resize],C":{"action":"spawn grim -g region.png","submap":"region"},"#,
+            r#""submap[resize],D":{"action":"spawn grim shot.png","submap":"reset"},"#,
+            r#""submap[resize],E":{"release":"submap reset"},"#,
+            r#""submap[resize],F":"window-close"}}}"#,
+        );
+
+        assert_eq!(
+            kinds_from(reply),
+            [
+                ("A".to_owned(), Kind::ExitsSubmap),
+                ("B".to_owned(), Kind::EntersSubmap("move".into())),
+                ("C".to_owned(), Kind::EntersSubmap("region".into())),
+                ("D".to_owned(), Kind::Action),
+                ("E".to_owned(), Kind::ExitsSubmap),
+                ("F".to_owned(), Kind::Action),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_layer_exits_are_folded_into_every_submap() {
+        let reply = concat!(
+            r#"{"ok":{"override":false,"value":{"#,
+            r#""Escape":"submap reset","#,
+            r#""Mod+R":"submap resize","#,
+            r#""Mod+S":{"action":"spawn grim","submap":"capture"},"#,
+            r#""submap[resize],H":"window-close","#,
+            r#""submap[web],Escape":{"action":"submap reset","repeat":false}}}}"#,
+        );
+        let binds = only_binds(reply);
+        let exits = |submap: &str| -> Vec<&Bind> {
+            binds
+                .iter()
+                .filter(|bind| bind.submap == submap && bind.kind == Kind::ExitsSubmap)
+                .collect()
+        };
+        let escape = |submap: &str| Bind {
+            submap: submap.into(),
+            kind: Kind::ExitsSubmap,
+            ..action(&[], "Escape", "submap reset")
+        };
+
+        // Into the Submaps the Binds live in and those they enter; a
+        // Submap's own Bind on the same keys wins.
+        assert_eq!(exits(""), [&escape("")]);
+        assert_eq!(exits("resize"), [&escape("resize")]);
+        assert_eq!(exits("capture"), [&escape("capture")]);
+        assert_eq!(exits("web"), [&escape("web")]);
+        assert_eq!(binds.len(), 7, "{binds:#?}");
+    }
+
+    /// The keys and kinds of the Binds in `submap`, as sent for the reply
+    /// recorded from a live Umbriel 1.0.0.
+    fn recorded(submap: &str) -> Vec<(Vec<Modifier>, String, Kind)> {
+        only_binds(include_str!("umbriel/testdata/keybinds.json"))
+            .into_iter()
+            .filter(|bind| bind.submap == submap)
+            .map(|bind| (bind.modifiers, bind.key, bind.kind))
+            .collect()
+    }
+
+    #[test]
+    fn a_recorded_reply_gives_each_submap_its_binds() {
+        use Modifier::*;
+        let key = |modifiers: &[Modifier], key: &str, kind: Kind| {
+            (modifiers.to_vec(), key.to_owned(), kind)
+        };
+
+        assert_eq!(
+            recorded("screencapture"),
+            [
+                key(&[], "1", Kind::Action),
+                key(&[], "2", Kind::EntersSubmap("region".into())),
+                key(&[], "Escape", Kind::ExitsSubmap),
+                key(&[Super], "X", Kind::ExitsSubmap),
+            ]
+        );
+        assert_eq!(
+            recorded("resize"),
+            [
+                key(&[Ctrl, Alt], "W", Kind::EntersSubmap("web".into())),
+                key(&[Ctrl], "Left", Kind::Action),
+                key(&[], "H", Kind::Action),
+                key(&[], "Return", Kind::ExitsSubmap),
+                key(&[Shift], "L", Kind::Action),
+                key(&[], "Escape", Kind::ExitsSubmap),
+            ]
+        );
+        assert_eq!(recorded("region"), [key(&[], "Escape", Kind::ExitsSubmap)]);
+    }
+
+    #[test]
+    fn a_modifier_bound_alone_is_its_own_key() {
+        let reply = r#"{"ok":{"override":false,"value":{"Mod":"spawn noctalia msg panel-toggle launcher"}}}"#;
+
+        assert_eq!(
+            only_binds(reply),
+            [action(
+                &[],
+                "Super",
+                "spawn noctalia msg panel-toggle launcher"
+            )]
+        );
+    }
+
+    #[test]
+    fn without_a_keybinds_table_no_binds_are_sent() {
+        let umbriel = FakeUmbriel::start(&[r#"{"event":"submap","data":"resize"}"#]);
+
+        assert_eq!(events_from(&umbriel), [stack(&["resize"])]);
     }
 
     #[test]

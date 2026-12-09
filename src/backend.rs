@@ -119,8 +119,8 @@ impl Bind {
 /// What a Bind does to the Submap stack, which decides its Hint's group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
-    /// Enters another Submap. Hyprland cannot tell; an Override can.
-    EntersSubmap,
+    /// Enters the Submap it names. Hyprland cannot tell; an Override can.
+    EntersSubmap(String),
     /// Leaves the active Submap.
     ExitsSubmap,
     /// Anything else.

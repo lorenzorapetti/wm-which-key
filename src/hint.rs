@@ -31,7 +31,7 @@ impl Heading {
     /// The group a Bind of `kind` is listed under.
     fn of(kind: &Kind) -> Self {
         match kind {
-            Kind::EntersSubmap => Heading::Submaps,
+            Kind::EntersSubmap(_) => Heading::Submaps,
             Kind::Action => Heading::Actions,
             Kind::ExitsSubmap => Heading::Exit,
         }
@@ -159,8 +159,8 @@ fn hint(bind: &Bind, over: Option<&Override>) -> Hint {
 
 /// The Bind's description; else its Hyprland dispatcher's name, `resize`
 /// for `HL.Dispatcher(resize)`; else "Lua function" for a Lua
-/// `function: 0x…`; else the action text as it is. Every Bind gets a
-/// label, so none is hidden for lack of one.
+/// `function: 0x…`; else its Umbriel action text cleaned up. Every Bind
+/// gets a label, so none is hidden for lack of one.
 fn label(bind: &Bind) -> String {
     if let Some(description) = &bind.description {
         return description.clone();
@@ -175,7 +175,32 @@ fn label(bind: &Bind) -> String {
     if bind.action.starts_with("function: ") {
         return "Lua function".to_owned();
     }
-    bind.action.clone()
+    umbriel_label(&bind.action)
+}
+
+/// An Umbriel action's text made readable: `spawn` gives the program's
+/// file name and its arguments (`spawn /usr/bin/kitty -1` → "kitty -1"),
+/// `submap <name>` the Submap entered, and any other action its words in
+/// sentence case, then its arguments (`window-focus-left` → "Window
+/// focus left").
+fn umbriel_label(action: &str) -> String {
+    let (name, args) = action.split_once(' ').unwrap_or((action, ""));
+    let args = args.trim();
+    match name {
+        "spawn" => {
+            let (program, rest) = args.split_once(' ').unwrap_or((args, ""));
+            let program = program.rsplit('/').next().unwrap_or(program);
+            [program, rest.trim()].join(" ").trim_end().to_owned()
+        }
+        "submap" if !args.is_empty() && args != "reset" => args.to_owned(),
+        _ => {
+            let mut words = name.replace('-', " ");
+            if let Some(first) = words.get(..1) {
+                words.replace_range(..1, &first.to_uppercase());
+            }
+            [words.as_str(), args].join(" ").trim_end().to_owned()
+        }
+    }
 }
 
 /// The Bind's keycaps: each modifier's symbol, then the key, a single
@@ -271,7 +296,7 @@ mod tests {
         let binds = [
             bind(&[], "ESCAPE", "Leave", Kind::ExitsSubmap),
             action("L", "Grow"),
-            bind(&[], "M", "Move", Kind::EntersSubmap),
+            bind(&[], "M", "Move", Kind::EntersSubmap("move".into())),
         ];
 
         assert_eq!(
@@ -387,10 +412,32 @@ mod tests {
     }
 
     #[test]
-    fn any_other_action_without_a_description_is_labelled_with_its_text() {
+    fn an_umbriel_action_is_labelled_with_its_cleaned_up_text() {
+        let binds = [
+            undescribed("A", "spawn kitty"),
+            undescribed(
+                "B",
+                "spawn /nix/store/xa7zgbzsm0vsi8ikp7x3h6fp8nzmkyd2-vicinae-0.30.1/bin/vicinae toggle",
+            ),
+            undescribed("C", "window-focus-left"),
+            undescribed("D", "workspace-switch --index 1"),
+            undescribed("E", "submap resize"),
+            undescribed("F", "submap reset"),
+        ];
+
         assert_eq!(
-            listed(&[undescribed("K", "spawn kitty")]),
-            [group(Heading::Actions, &["spawn kitty"])]
+            listed(&binds),
+            [group(
+                Heading::Actions,
+                &[
+                    "kitty",
+                    "vicinae toggle",
+                    "Window focus left",
+                    "Workspace switch --index 1",
+                    "resize",
+                    "Submap reset",
+                ]
+            )]
         );
     }
 

@@ -172,40 +172,65 @@ fn bind(path: &Path) -> UnixListener {
     UnixListener::bind(path).unwrap_or_else(|e| panic!("bind {}: {e}", path.display()))
 }
 
-/// A fake Umbriel IPC socket in a temp directory. It accepts one client,
-/// records the first line the client writes, then plays its event lines
-/// and closes the connection.
+/// A fake Umbriel IPC socket in a temp directory. Like Umbriel, it
+/// reads one request per connection: it answers the subscription by
+/// playing its event lines and closing, and `config-get keybinds` with its
+/// recorded reply.
 pub struct FakeUmbriel {
     /// Holds the socket; it is removed when the fake is dropped.
     _dir: TempDir,
     socket: PathBuf,
-    received: Arc<Mutex<Option<String>>>,
+    requests: RequestLog,
 }
 
 impl FakeUmbriel {
-    /// Starts a compositor whose socket answers the subscription with
-    /// `lines`, then closes.
+    /// The reply of an Umbriel with no config file, whose `[keybinds]`
+    /// table does not exist.
+    pub const NO_KEYBINDS: &str = r#"{"err":"unknown config key: keybinds"}"#;
+
+    /// Starts a compositor with no config file whose socket answers the
+    /// subscription with `lines`, then closes.
     pub fn start(lines: &[&str]) -> Self {
+        Self::start_with_keybinds(Self::NO_KEYBINDS, lines)
+    }
+
+    /// Like [`FakeUmbriel::start`], with `keybinds_reply` as the reply to
+    /// `config-get keybinds`.
+    pub fn start_with_keybinds(keybinds_reply: &str, lines: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("umbriel.sock");
         let listener = bind(&socket);
-        let payload: Vec<u8> = lines
+        let events: Vec<u8> = lines
             .iter()
             .flat_map(|line| line.bytes().chain(*b"\n"))
             .collect();
-        let received = Arc::new(Mutex::new(None));
-        let record = Arc::clone(&received);
+        let keybinds: Vec<u8> = keybinds_reply.bytes().chain(*b"\n").collect();
+        let requests = RequestLog::default();
+        let log = Arc::clone(&requests);
         thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept Umbriel client");
-            let mut request = String::new();
-            let _ = BufReader::new(&stream).read_line(&mut request);
-            *record.lock().unwrap() = Some(request);
-            let _ = (&stream).write_all(&payload);
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (events, keybinds, log) = (events.clone(), keybinds.clone(), Arc::clone(&log));
+                thread::spawn(move || {
+                    let mut request = String::new();
+                    let _ = BufReader::new(&stream).read_line(&mut request);
+                    let reply = if request.starts_with(r#"{"cmd":"subscribe""#) {
+                        events
+                    } else if request == "{\"cmd\":\"config-get\",\"args\":[\"keybinds\"]}\n" {
+                        keybinds
+                    } else {
+                        b"{\"err\":\"unknown command\"}\n".to_vec()
+                    };
+                    log.lock().unwrap().push(request);
+                    // The client may already be gone; that is its business.
+                    let _ = (&stream).write_all(&reply);
+                });
+            }
         });
         Self {
             _dir: dir,
             socket,
-            received,
+            requests,
         }
     }
 
@@ -214,9 +239,10 @@ impl FakeUmbriel {
         self.socket.clone()
     }
 
-    /// The first line the client wrote, with its newline, once it has.
-    pub fn received(&self) -> Option<String> {
-        self.received.lock().unwrap().clone()
+    /// Every request line the clients wrote, with its newline, in the
+    /// order they arrived.
+    pub fn received(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
