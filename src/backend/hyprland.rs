@@ -218,15 +218,20 @@ fn forward_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<BackendEve
     // A send fails only once the main loop has gone, so stop with it.
     let send = |event: BackendEvent| tx.send(event).is_ok();
 
-    // Binds go first, so that the first Submap already has them.
-    match sockets.binds() {
+    // Binds go first, so that the first Submap already has them. The last
+    // Binds sent are kept, so that a reload sends only a real change.
+    let mut binds = match sockets.binds() {
         Ok(binds) => {
-            if !send(BackendEvent::BindsChanged(binds)) {
+            if !send(BackendEvent::BindsChanged(binds.clone())) {
                 return;
             }
+            Some(binds)
         }
-        Err(e) => eprintln!("wm-which-key: could not fetch the Hyprland binds: {e}"),
-    }
+        Err(e) => {
+            eprintln!("wm-which-key: could not fetch the Hyprland binds: {e}");
+            None
+        }
+    };
 
     // The output goes before the Submap, so that the first Popup is
     // already on it. With none, the compositor chooses.
@@ -283,6 +288,37 @@ fn forward_changes(sockets: &Sockets, events: UnixStream, tx: &Sender<BackendEve
                 }
                 stack = next;
                 send(BackendEvent::SubmapStackChanged(stack.clone()))
+            }
+            "configreloaded" => {
+                // A reload can change every Bind. Binds go first, so that a
+                // Submap the reload changes already has them.
+                match sockets.binds() {
+                    Ok(next) if binds.as_ref() != Some(&next) => {
+                        binds = Some(next.clone());
+                        if !send(BackendEvent::BindsChanged(next)) {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("wm-which-key: could not fetch the reloaded Hyprland binds: {e}")
+                    }
+                }
+                // Whether a reload resets the active Submap is not known,
+                // so ask rather than assume.
+                match sockets.current_stack() {
+                    Ok(next) if next != stack => {
+                        stack = next;
+                        send(BackendEvent::SubmapStackChanged(stack.clone()))
+                    }
+                    Ok(_) => true,
+                    Err(e) => {
+                        eprintln!(
+                            "wm-which-key: could not query the reloaded Hyprland submap: {e}"
+                        );
+                        true
+                    }
+                }
             }
             _ => true,
         };
@@ -592,7 +628,6 @@ mod tests {
                 "activewindow>>kitty,~>>fish",
                 "not an event",
                 "submap>>odd>>name",
-                "configreloaded>>",
             ],
         );
 
@@ -648,6 +683,65 @@ mod tests {
         let hyprland = FakeHyprland::start_with_monitors(&monitors, &[] as &[&str]);
 
         assert_eq!(outputs_from(&hyprland), []);
+    }
+
+    /// The Binds the backend sent, in order.
+    fn binds_from(hyprland: &FakeHyprland) -> Vec<BackendEvent> {
+        events_from(hyprland)
+            .into_iter()
+            .filter(|event| matches!(event, BackendEvent::BindsChanged(_)))
+            .collect()
+    }
+
+    /// The Binds sent for a `j/binds` reply of one `exec_cmd` Bind of
+    /// `key` in the resize Submap, described as `description`.
+    fn resize_bind_reply(key: &str, description: &str) -> (String, BackendEvent) {
+        let json = binds_json(&[hypr_bind("resize", false, 0, key, 0, description)]);
+        let sent = BackendEvent::BindsChanged(vec![bind(
+            "resize",
+            &[],
+            key,
+            Some(description),
+            "HL.Dispatcher(exec_cmd)",
+        )]);
+        (json, sent)
+    }
+
+    #[test]
+    fn a_reload_fetches_the_binds_again_and_sends_the_new_ones() {
+        let (before, sent_before) = resize_bind_reply("LEFT", "Left");
+        let (after, sent_after) = resize_bind_reply("RIGHT", "Right");
+        let hyprland =
+            FakeHyprland::start_reloading(&[&before, &after], &["default"], &["configreloaded>>"]);
+
+        assert_eq!(binds_from(&hyprland), [sent_before, sent_after]);
+        assert_eq!(hyprland.times_asked("j/binds"), 2);
+    }
+
+    #[test]
+    fn a_reload_that_leaves_the_binds_alone_sends_nothing() {
+        let (binds, sent) = resize_bind_reply("LEFT", "Left");
+        let hyprland =
+            FakeHyprland::start_reloading(&[&binds], &["default"], &["configreloaded>>"]);
+
+        assert_eq!(binds_from(&hyprland), [sent]);
+        assert_eq!(hyprland.times_asked("j/binds"), 2);
+    }
+
+    #[test]
+    fn a_reload_queries_the_submap_again_and_sends_a_change() {
+        let hyprland =
+            FakeHyprland::start_reloading(&["[]"], &["resize", "default"], &["configreloaded>>"]);
+
+        assert_eq!(stacks_from(&hyprland), [stack(&["resize"]), stack(&[])]);
+        assert_eq!(hyprland.times_asked("submap"), 2);
+    }
+
+    #[test]
+    fn a_reload_in_the_same_submap_sends_no_stack() {
+        let hyprland = FakeHyprland::start_reloading(&["[]"], &["resize"], &["configreloaded>>"]);
+
+        assert_eq!(stacks_from(&hyprland), [stack(&["resize"])]);
     }
 
     #[test]

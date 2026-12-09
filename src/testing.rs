@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -53,15 +54,26 @@ pub fn play_lines(path: &Path, lines: &[impl AsRef<[u8]>], wait: Duration) {
     });
 }
 
+/// Every request a fake compositor has received, oldest first.
+pub type RequestLog = Arc<Mutex<Vec<String>>>;
+
 /// Listens on `path` and answers one request per connection, the way
-/// Hyprland's request socket does: one read, one reply, then close.
-/// Requests without a recorded reply get `unknown request`.
-pub fn answer_requests(path: &Path, replies: &[(&str, &str)]) {
+/// Hyprland's request socket does: one read, one reply, then close. Each
+/// request gets its recorded replies in turn, the last one again once
+/// they run out. Requests without a recorded reply get `unknown request`.
+/// Returns the log of the requests received; each is logged before it is
+/// answered.
+pub fn answer_requests(path: &Path, replies: &[(&str, &[&str])]) -> RequestLog {
     let listener = bind(path);
-    let replies: HashMap<String, String> = replies
+    let replies: HashMap<String, Vec<String>> = replies
         .iter()
-        .map(|(request, reply)| (request.to_string(), reply.to_string()))
+        .map(|(request, replies)| {
+            let replies = replies.iter().map(|reply| reply.to_string()).collect();
+            (request.to_string(), replies)
+        })
         .collect();
+    let log = RequestLog::default();
+    let received = Arc::clone(&log);
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
@@ -69,13 +81,19 @@ pub fn answer_requests(path: &Path, replies: &[(&str, &str)]) {
             let Ok(n) = stream.read(&mut buf) else {
                 continue;
             };
-            let request = String::from_utf8_lossy(&buf[..n]);
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let mut received = received.lock().unwrap();
+            let asked_before = received.iter().filter(|r| **r == request).count();
             let reply = replies
-                .get(request.as_ref())
-                .map_or("unknown request", String::as_str);
+                .get(&request)
+                .and_then(|replies| replies.get(asked_before).or(replies.last()));
+            received.push(request);
+            drop(received);
+            let reply = reply.map_or("unknown request", String::as_str);
             let _ = stream.write_all(reply.as_bytes());
         }
     });
+    log
 }
 
 /// One `j/binds` entry the way Hyprland 0.57 writes it, with an
@@ -157,6 +175,7 @@ fn bind(path: &Path) -> UnixListener {
 /// A fake Hyprland instance under a temp `XDG_RUNTIME_DIR`.
 pub struct FakeHyprland {
     runtime_dir: TempDir,
+    requests: RequestLog,
 }
 
 impl FakeHyprland {
@@ -176,7 +195,7 @@ impl FakeHyprland {
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
     ) -> Self {
-        Self::start_inner("[]", "[]", current_submap, events, open_for)
+        Self::start_inner(&["[]"], "[]", &[current_submap], events, open_for)
     }
 
     /// Like [`FakeHyprland::start`], with `binds_json` as the reply to
@@ -186,38 +205,69 @@ impl FakeHyprland {
         current_submap: &str,
         events: &[impl AsRef<[u8]>],
     ) -> Self {
-        Self::start_inner(binds_json, "[]", current_submap, events, Duration::ZERO)
+        Self::start_inner(
+            &[binds_json],
+            "[]",
+            &[current_submap],
+            events,
+            Duration::ZERO,
+        )
     }
 
     /// Like [`FakeHyprland::start`] in the default layer, with
     /// `monitors_json` as the reply to `j/monitors`.
     pub fn start_with_monitors(monitors_json: &str, events: &[impl AsRef<[u8]>]) -> Self {
-        Self::start_inner("[]", monitors_json, "default", events, Duration::ZERO)
+        Self::start_inner(&["[]"], monitors_json, &["default"], events, Duration::ZERO)
     }
 
-    /// Starts a compositor answering `j/binds` with `binds_json`,
-    /// `j/monitors` with `monitors_json` and `submap` with
-    /// `current_submap`, whose event socket plays `events` and stays open
-    /// for `open_for` before it closes.
+    /// Like [`FakeHyprland::start`], but each `j/binds` request is
+    /// answered with the next of `binds_replies` and each `submap`
+    /// request with the next of `submap_replies`, the last one again once
+    /// they run out, as a compositor whose config is reloaded would.
+    pub fn start_reloading(
+        binds_replies: &[&str],
+        submap_replies: &[&str],
+        events: &[impl AsRef<[u8]>],
+    ) -> Self {
+        Self::start_inner(binds_replies, "[]", submap_replies, events, Duration::ZERO)
+    }
+
+    /// Starts a compositor answering `j/binds` with `binds_replies` in
+    /// turn, `j/monitors` with `monitors_json` and `submap` with
+    /// `submap_replies` in turn, whose event socket plays `events` and
+    /// stays open for `open_for` before it closes.
     fn start_inner(
-        binds_json: &str,
+        binds_replies: &[&str],
         monitors_json: &str,
-        current_submap: &str,
+        submap_replies: &[&str],
         events: &[impl AsRef<[u8]>],
         open_for: Duration,
     ) -> Self {
         let runtime_dir = tempfile::tempdir().unwrap();
         let instance = Self::instance_dir(runtime_dir.path());
-        answer_requests(
+        let requests = answer_requests(
             &instance.join(".socket.sock"),
             &[
-                ("submap", current_submap),
-                ("j/binds", binds_json),
-                ("j/monitors", monitors_json),
+                ("submap", submap_replies),
+                ("j/binds", binds_replies),
+                ("j/monitors", &[monitors_json]),
             ],
         );
         play_lines(&instance.join(".socket2.sock"), events, open_for);
-        Self { runtime_dir }
+        Self {
+            runtime_dir,
+            requests,
+        }
+    }
+
+    /// How many times `request` has been asked so far.
+    pub fn times_asked(&self, request: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| *asked == request)
+            .count()
     }
 
     fn instance_dir(runtime_dir: &Path) -> PathBuf {
