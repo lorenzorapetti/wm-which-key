@@ -7,12 +7,15 @@ use crate::hint::{Chip, Group, Heading, Model};
 
 /// The mark after the label of a Hint that enters a Submap.
 const ENTERS_MARK: &str = " ▸";
+/// The extra space between a heading's letters, in Pango units: a
+/// pixel, at the default size, spreading the small uppercase out.
+const HEADING_TRACKING: i32 = pango::SCALE;
 /// The space between a chip's text and its left and right edges.
-const CHIP_PADDING_X: i32 = 8;
+const CHIP_PADDING_X: i32 = 7;
 /// The space between a chip's text and its top and bottom edges.
-const CHIP_PADDING_Y: i32 = 2;
+const CHIP_PADDING_Y: i32 = 3;
 /// The space between a chip and the separator on either side of it.
-const CHIP_GAP: i32 = 6;
+const CHIP_GAP: i32 = 4;
 /// The chip that stands for the enclosing Submaps cut from an overlong
 /// Breadcrumb.
 const CHIP_ELLIPSIS: &str = "…";
@@ -77,11 +80,11 @@ pub fn render(model: &Model, theme: &Theme, available_height: Option<u32>, scale
     let fonts = Fonts::new(theme);
     // The border, then the inset, between the edge and the content.
     let inset = px(theme.border_width) + px(theme.padding);
-    let mut header = Header::new(&scratch, &fonts.text, &model.breadcrumb);
+    let mut header = Header::new(&scratch, &fonts.breadcrumb, &model.breadcrumb);
     let mut lines = lay_out(&scratch, theme, &fonts, &model.groups);
     // The header, then a section's gap before the first group, if any.
     let header_height = match &header {
-        Some(header) if !lines.is_empty() => header.height + px(theme.section_gap),
+        Some(header) if !lines.is_empty() => header.height + px(theme.breadcrumb_gap),
         Some(header) => header.height,
         None => 0,
     };
@@ -225,8 +228,10 @@ fn px(length: u32) -> i32 {
 /// hands the families to fontconfig, which resolves aliases such as
 /// `sans-serif` and falls back for missing glyphs.
 struct Fonts {
-    /// Labels, the Breadcrumb and the `… N more` row.
+    /// Labels and the `… N more` row.
     text: pango::FontDescription,
+    /// The Breadcrumb chips.
+    breadcrumb: pango::FontDescription,
     /// The group headings.
     heading: pango::FontDescription,
     /// The keycaps.
@@ -238,6 +243,11 @@ impl Fonts {
     fn new(theme: &Theme) -> Self {
         Self {
             text: font(&theme.font_family, theme.font_size, pango::Weight::Normal),
+            breadcrumb: font(
+                &theme.font_family,
+                theme.breadcrumb_font_size,
+                pango::Weight::Normal,
+            ),
             heading: font(&theme.font_family, theme.heading_size, pango::Weight::Bold),
             keycap: font(
                 &theme.keycap_font_family,
@@ -312,6 +322,9 @@ fn lay_out(cr: &cairo::Context, theme: &Theme, fonts: &Fonts, groups: &[Group]) 
     let mut lines = Vec::new();
     for (i, group) in groups.iter().enumerate() {
         let heading = text(&group.heading.text().to_uppercase(), &fonts.heading);
+        let tracking = pango::AttrList::new();
+        tracking.insert(pango::AttrInt::new_letter_spacing(HEADING_TRACKING));
+        heading.set_attributes(Some(&tracking));
         let (label_width, height) = heading.pixel_size();
         lines.push(Line {
             label: heading,
@@ -413,6 +426,15 @@ fn layout(cr: &cairo::Context, text: &str, font: &pango::FontDescription) -> pan
     layout
 }
 
+/// `name` with its first letter upper-cased, as a Breadcrumb chip shows
+/// a Submap's name.
+fn capitalise(name: &str) -> String {
+    let mut chars = name.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// The Breadcrumb laid out as a row of chips joined by separators, but not
 /// yet placed.
 struct Header {
@@ -481,7 +503,7 @@ impl Header {
         let font = font.clone();
         let chips: Vec<_> = breadcrumb
             .iter()
-            .map(|chip| ChipLayout::new(cr, &font, &chip.name, chip.active))
+            .map(|chip| ChipLayout::new(cr, &font, &capitalise(&chip.name), chip.active))
             .collect();
         let text_height = chips.iter().map(|chip| chip.text.pixel_size().1).max();
         let separator = layout(cr, CHIP_SEPARATOR, &font);
@@ -498,18 +520,20 @@ impl Header {
 
     /// How far below the top of chips `height` pixels tall their text's
     /// layouts in `font` start, measured on `cr`, so that the font's
-    /// x-height, from the top of a lowercase `x` down to the baseline, is
-    /// centred in them, with descenders hanging below. Centring the
-    /// layouts' logical boxes would leave lowercase text low, as they
-    /// hold the font's full ascent, and centring the text's ink would
-    /// leave it high, as descenders are light and outweighed by the
-    /// letters' bodies.
+    /// cap height, from the top of a capital `H` down to the baseline, is
+    /// centred in them, with descenders hanging below. The chips' names
+    /// start with a capital, so centring the x-height would leave them
+    /// high, the capital and ascenders rising above the middle; centring
+    /// the layouts' logical boxes would leave them low, as they hold the
+    /// font's full ascent; and centring the text's ink would leave them
+    /// high, as descenders are light and outweighed by the letters'
+    /// bodies.
     fn text_top(cr: &cairo::Context, font: &pango::FontDescription, height: i32) -> f64 {
         // Unrounded, as a fractional scale shows a fraction of a pixel:
         // `cr` measures with unhinted metrics.
-        let x_height = layout(cr, "x", font).extents().0;
+        let cap_height = layout(cr, "H", font).extents().0;
         let pixels = |units: i32| f64::from(units) / f64::from(pango::SCALE);
-        (f64::from(height) - pixels(x_height.height())) / 2.0 - pixels(x_height.y())
+        (f64::from(height) - pixels(cap_height.height())) / 2.0 - pixels(cap_height.y())
     }
 
     /// The chips' width with the separators between them, in pixels.
@@ -687,6 +711,14 @@ fn packed_pixels(surface: &cairo::ImageSurface) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chips_capitalise_the_submaps_names() {
+        assert_eq!(
+            ["resize", "Launch", "élan", ""].map(super::capitalise),
+            ["Resize", "Launch", "Élan", ""]
+        );
+    }
+
     use super::*;
     use crate::hint::{Chip, Hint};
 
@@ -806,10 +838,10 @@ mod tests {
     }
 
     #[test]
-    fn the_x_height_is_centred_in_the_active_chips_pill_at_any_scale() {
-        // Lowercase `x`s span the x-height and nothing else.
+    fn the_cap_height_is_centred_in_the_active_chips_pill_at_any_scale() {
+        // Capital `H`s span the cap height and nothing else.
         let model = Model {
-            breadcrumb: vec![chip("xxxxxxxx", true)],
+            breadcrumb: vec![chip("HHHHHHHH", true)],
             groups: vec![group(Heading::Actions, hints(1))],
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -820,7 +852,7 @@ mod tests {
             let (above, below) = (text_top - top, bottom - text_bottom);
             assert!(
                 above.abs_diff(below) <= 1,
-                "at {scale}x, {above} rows above the x-height and {below} below"
+                "at {scale}x, {above} rows above the cap height and {below} below"
             );
         }
     }
@@ -1172,6 +1204,27 @@ mod tests {
             [rows, sections, labels, keycaps],
             [(0, 20), (0, 5), (5, 0), (5, 0)]
         );
+    }
+
+    #[test]
+    fn the_theme_sets_the_space_below_the_breadcrumb() {
+        let model = Model {
+            breadcrumb: vec![chip("resize", true)],
+            groups: vec![
+                group(Heading::Actions, hints(2)),
+                group(Heading::Exit, hints(2)),
+            ],
+        };
+        let height = |theme: Theme| render(&model, &theme, None, 1.0).height;
+        let default = Theme::default();
+
+        // Only below the Breadcrumb, not between the two groups.
+        let taller = height(Theme {
+            breadcrumb_gap: default.breadcrumb_gap + 5,
+            ..Theme::default()
+        });
+
+        assert_eq!(taller - height(default), 5);
     }
 
     #[test]

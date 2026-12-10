@@ -110,8 +110,10 @@ pub struct Theme {
     pub font_family: String,
     /// The family of keycaps.
     pub keycap_font_family: String,
-    /// The size of labels and the Breadcrumb, in points.
+    /// The size of labels, in points.
     pub font_size: f64,
+    /// The size of the Breadcrumb chips' text, in points.
+    pub breadcrumb_font_size: f64,
     /// The size of the keycaps' text, in points.
     pub keycap_font_size: f64,
     /// The Popup's least width, padding included.
@@ -162,6 +164,8 @@ pub struct Theme {
     pub row_gap: u32,
     /// The space between two groups.
     pub section_gap: u32,
+    /// The space between the Breadcrumb and the first group.
+    pub breadcrumb_gap: u32,
 }
 
 /// The defaults: the Catppuccin Mocha palette.
@@ -172,6 +176,7 @@ impl Default for Theme {
             font_family: "sans-serif".into(),
             keycap_font_family: "monospace".into(),
             font_size: 11.0,
+            breadcrumb_font_size: 9.0,
             keycap_font_size: 10.0,
             min_width: 0,
             max_width: 480,
@@ -186,7 +191,7 @@ impl Default for Theme {
             dim_color: rgb(0x7f, 0x84, 0x9c),
             breadcrumb_active_fg: rgb(0x1e, 0x1e, 0x2e),
             breadcrumb_active_bg: rgb(0xcb, 0xa6, 0xf7),
-            heading_color: rgb(0xa6, 0xad, 0xc8),
+            heading_color: rgb(0x7f, 0x84, 0x9c),
             heading_size: 8.0,
             keycap_fg: rgb(0xf9, 0xe2, 0xaf),
             keycap_bg: rgb(0x31, 0x32, 0x44),
@@ -195,7 +200,8 @@ impl Default for Theme {
             keycap_gap: 3,
             label_gap: 24,
             row_gap: 4,
-            section_gap: 10,
+            section_gap: 16,
+            breadcrumb_gap: 16,
         }
     }
 }
@@ -585,12 +591,13 @@ mod tests {
                 theme.font_family.as_str(),
                 theme.keycap_font_family.as_str(),
                 theme.font_size,
+                theme.breadcrumb_font_size,
                 theme.keycap_font_size
             ),
-            ("sans-serif", "monospace", 11.0, 10.0)
+            ("sans-serif", "monospace", 11.0, 9.0, 10.0)
         );
         assert_eq!((theme.min_width, theme.max_width), (0, 480));
-        assert_eq!(theme.keycap_gap, 3);
+        assert_eq!((theme.keycap_gap, theme.breadcrumb_gap), (3, 16));
         assert_eq!(
             [
                 theme.background,
@@ -682,6 +689,7 @@ mod tests {
              font_family = \"Inter, sans-serif\"\n\
              keycap_font_family = \"JetBrains Mono\"\n\
              font_size = 12.5\n\
+             breadcrumb_font_size = 8.5\n\
              keycap_font_size = 9.5\n\
              min_width = 200\n\
              max_width = 600\n\
@@ -705,7 +713,8 @@ mod tests {
              keycap_gap = 5\n\
              label_gap = 30\n\
              row_gap = 6\n\
-             section_gap = 14\n",
+             section_gap = 14\n\
+             breadcrumb_gap = 20\n",
         )
         .unwrap();
 
@@ -715,6 +724,7 @@ mod tests {
                 font_family: "Inter, sans-serif".into(),
                 keycap_font_family: "JetBrains Mono".into(),
                 font_size: 12.5,
+                breadcrumb_font_size: 8.5,
                 keycap_font_size: 9.5,
                 min_width: 200,
                 max_width: 600,
@@ -739,6 +749,7 @@ mod tests {
                 label_gap: 30,
                 row_gap: 6,
                 section_gap: 14,
+                breadcrumb_gap: 20,
             }
         );
     }
